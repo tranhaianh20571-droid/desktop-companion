@@ -487,8 +487,8 @@ P4 是唯一不可拆的发布：删除宿主代码与加入官方条目必须�
 | `examples/hello-plugin/plugin.json`、`ui/index.html`、`ui/second/index.html`、`ui/main.js`、`ui/style.css`、`ui/icon.svg`、`bin/sidecar.py`、`README.md`、`EXPECTED.md`、`build.py` | Create | 最小示例插件，id 与调试钩子一致为 `com.desktopcompanion.hello`；两窗口、菜单、设置行、三条端点，`ui/main.js` 调全 8 个 RPC 方法并原样显示错误；Python 侧车用 `ThreadingHTTPServer`，示范长任务期间 `/health` 与取消仍可响应。 |
 | `src-tauri/src/plugin_host.rs` 测试 | Modify | 新增：菜单 `window` 覆盖与缺省、CSP 头含 `http://ipc.localhost`、`{id}` 两种路径、错误信封透传、启动中占位与销毁撤销、`sidecar.restart` 成功与失败。 |
 | `src-tauri/src/plugin_sidecar.rs` 测试 | Modify | 该文件目前没有测试；新增最小 HTTP 夹具，覆盖令牌校验、错误信封、超时、`host-stdio.log` 轮转、`${dataDir}` 替换、`maxInFlight` 计数与 `BUSY`。 |
-| `scripts/check-host-boundary.mjs` | Create | 宿主边界门禁；`scripts/` 目录在 P1 同时创建。门禁自身与 `host_has_no_coach_commands` 测试里的关键字用拼接字符串构造（如 `'coa' + 'ch'`），避免门禁扫到自己。 |
-| `package.json` | Modify | 增加 `check:boundary` 脚本（`node scripts/check-host-boundary.mjs`），并作为 `npm test` 的前置步骤；仓库没有 CI，这是唯一门禁入口。 |
+| `scripts/check-host-boundary.mjs` | Create | 宿主边界门禁；`scripts/` 目录在 P1 同时创建。门禁自身与 `host_has_no_coach_commands` 测试里的关键字用拼接字符串构造（如 `'coa' + 'ch'`），避免门禁扫到自己。P1 只提供脚本与 `--report` 模式；此时宿主仍有复盘代码，严格模式要到 P4 才会通过。 |
+| `package.json` | Modify | 增加 `check:boundary`（严格）与 `check:boundary:report`（只报告）两个脚本；P1 不并入 `npm test`，P4 再把严格模式接到测试前置。 |
 | `src-tauri/capabilities/plugins.json` | 不改 | 不新增 capability 项；新增的 `sidecar.restart` 仍在 `allow-plugin-rpc` 覆盖内，插件窗口权限不变。 |
 
 P1 不触碰 coach 模块；内置复盘继续走宿主命令，行为不变。
@@ -580,8 +580,8 @@ P2 出口：本地 zip 安装后菜单出现；`coach` 与 `model` 两个窗口�
 | `desktop-companion/PRODUCT.md` | Modify | 删掉把“AI 协作复盘窗口”当作核心旅程与设置窗口样式根的描述（`:10`、`:25`、`:28`）。 |
 | `desktop-companion/docs/README.md` | Modify | 更新指向 `.project-to-act/docs/desktop-companion-coach.md` 的入口，改为指向插件仓库。 |
 | `.project-to-act/docs/desktop-companion-coach.md` | Modify | 标注“设计已迁至插件仓库”，保留历史决策；更新 `docs/README.md` 登记。 |
-| `scripts/check-host-boundary.mjs` | Create | 扫描宿主 `src/`、`src-tauri/src/`、`src-tauri/build.rs`、`capabilities/`、`tauri.conf.json`，出现 `coach`、`复盘`、`model_settings`、`model_connection`、`test_model_connection`、`templates`、`list_templates`、`open_coach` 即失败；同时扫描 `capabilities/` 的 `allow-*` 名。排除 `official/`、`docs/`、`AGENTS.md`。 |
-| `package.json` | Modify | 增加 `check:boundary` 脚本，并入 `npm test` 前置或 CI 门禁。 |
+| `scripts/check-host-boundary.mjs` | 不新增（P1 已创建） | 扫描宿主 `src/`、`src-tauri/src/`、`src-tauri/build.rs`、`capabilities/`、`tauri.conf.json`，出现 `coach`、`复盘`、`model_settings`、`model_connection`、`test_model_connection`、`templates`、`list_templates`、`open_coach` 即失败；同时扫描 `capabilities/` 的 `allow-*` 名。P4 起严格模式应为 0 命中。 |
+| `package.json` | Modify | 把 `check:boundary` 接入 `npm test` 前置；仓库没有 CI，这是唯一门禁入口。 |
 | `official/coach-0.1.0.zip` + `coach-0.1.0.sig` | Create | 加入复盘包并签名。 |
 | `src-tauri/resources/todo-real-*.zip` | 不删 | 作为历史证据保留；`0.8.0` 被 `spikes/P4A-REAL-3-REPORT.md` 按路径引用。 |
 | `THIRD_PARTY_NOTICES.md` | Modify | Microsoft MIT 适配段随代码移出宿主，宿主声明同步删除，仓库内声明改指向插件仓库。 |

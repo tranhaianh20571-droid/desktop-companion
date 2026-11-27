@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>示例插件</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <main>
+      <h1>示例插件</h1>
+      <p class="hint">这个页面只通过 <code>plugin_rpc</code> 与宿主、侧车通信，没有直接调用任何 Tauri 命令。</p>
+      <div class="row" id="actions">
+        <button data-method="ping">ping</button>
+        <button data-method="info">plugin.info</button>
+        <button data-method="health">sidecar.health</button>
+        <button data-method="echo">sidecar.call /echo</button>
+        <button data-method="slow">sidecar.call /slow（5 秒）</button>
+        <button data-method="restart">sidecar.restart</button>
+        <button data-method="second">window.open second</button>
+        <button data-method="close">window.close</button>
+      </div>
+      <pre id="log" aria-live="polite"></pre>
+    </main>
+    <script src="main.js"></script>
+  </body>
+</html>

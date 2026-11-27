@@ -1,0 +1,72 @@
+{
+  "schemaVersion": 1,
+  "id": "com.desktopcompanion.hello",
+  "name": "示例插件",
+  "version": "0.1.0",
+  "engines": {
+    "pet": ">=0.1.0, <0.2.0",
+    "api": 1
+  },
+  "entry": {
+    "ui": "ui/index.html"
+  },
+  "contributes": {
+    "menu": {
+      "label": "示例插件",
+      "icon": "ui/icon.svg",
+      "window": "main",
+      "order": 900
+    },
+    "settings": [
+      {
+        "label": "示例设置",
+        "icon": "ui/icon.svg",
+        "window": "second",
+        "order": 900
+      }
+    ],
+    "windows": [
+      {
+        "id": "main",
+        "title": "示例插件",
+        "width": 520,
+        "height": 460,
+        "minWidth": 360,
+        "minHeight": 280
+      },
+      {
+        "id": "second",
+        "title": "示例插件 · 设置",
+        "ui": "ui/second/index.html",
+        "width": 420,
+        "height": 320
+      }
+    ]
+  },
+  "permissions": {
+    "sidecar": true
+  },
+  "sidecar": {
+    "command": "bin/sidecar.py",
+    "args": [
+      "--port",
+      "${port}",
+      "--log-file",
+      "${logFile}",
+      "--data-dir",
+      "${dataDir}"
+    ],
+    "health": {
+      "path": "/health"
+    },
+    "lifecycle": "window",
+    "limits": {
+      "maxInFlight": 2
+    },
+    "endpoints": [
+      { "id": "health", "method": "GET", "path": "/health", "timeoutMs": 5000, "maxBytes": 65536 },
+      { "id": "echo", "method": "POST", "path": "/api/echo", "timeoutMs": 5000, "maxBytes": 65536 },
+      { "id": "slow", "method": "POST", "path": "/api/slow", "timeoutMs": 15000, "maxBytes": 65536 }
+    ]
+  }
+}

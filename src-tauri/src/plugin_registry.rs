@@ -949,6 +949,14 @@ mod tests {
     }
 
     #[test]
+    fn example_plugin_manifest_is_valid() {
+        let manifest = include_str!("../../examples/hello-plugin/plugin.json");
+        let parsed: PluginManifest = serde_json::from_str(manifest).unwrap();
+        validate_manifest(&parsed).unwrap();
+        assert_eq!(parsed.id, "com.desktopcompanion.hello");
+    }
+
+    #[test]
     fn menu_window_must_be_declared() {
         let manifest = manifest_with(r#""menu": { "label": "Hello", "window": "missing" }"#);
         let parsed: PluginManifest = serde_json::from_str(&manifest).unwrap();
