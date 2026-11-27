@@ -138,7 +138,7 @@
 * **页面来源**：插件资源由宿主通过 `plugin://` 协议读出，页面 origin 是 `http://plugin.localhost/<pluginId>/<windowId>/...`。宿主在文档开头注入 `__PLUGIN_WINDOW_ID__`（当前窗口 id）与 `__PLUGIN_TOKEN__`（RPC 会话令牌）。
 * **安装目录**：`<appdata>/plugins/<pluginId>/versions/<version>/` 放代码，`current.json` 记当前版本、`source`（`official`/`local`）、`integrity`（`ok`/`modified`）、`zipSha256`、安装时间与文件清单，`previous.json` 记上一版同样的字段；`<appdata>/plugins/<pluginId>/data/` 放插件数据；`<appdata>/plugins/<pluginId>/logs/sidecar.log` 由侧车自己写，`logs/host-stdio.log` 由宿主捕获 stdout/stderr。卸载删 `versions/`、`logs/`、`current.json`、`previous.json`，保留 `data/`。`source` 与 `integrity` 分开记，避免“未验证”同时表示“本地来源”和“文件被改”。
 * **`ensure` 与 `prepare_replacement`**：`ensure` 是宿主内部动作——窗口已存在时只聚焦，不存在时先登记“启动中”、在需要时启动侧车、再建窗口；“先启动侧车再建窗”还是反过来由实现选择，但窗口不会因侧车失败而打不开。`prepare_replacement` 在覆盖安装或卸载前停侧车、关该插件的窗口、清理会话，再动文件。
-* **ZCode 库**：侧车默认读 `%USERPROFILE%\.zcode\db.sqlite`，可用 `--db` 覆盖；用户不需要配置，路径不存在时窗口打开并提示“未找到 ZCode 会话库”。
+* **ZCode 库**：侧车默认读 `%USERPROFILE%\.zcode\cli\db\db.sqlite`（与宿主现有 `coach.rs` 一致），支持 `ZCODE_STORAGE_DIR` 环境变量覆盖；`--db` 可再覆盖。路径不存在时窗口打开并提示“未找到 ZCode 会话库”。
 * **清单里的三处键名**：菜单与设置行分别写在 `contributes.menu` 与 `contributes.settings[]`；端点条目写在 `sidecar.endpoints[]`，每条字段为 `id`、`method`（`GET`/`POST`）、`path`、`timeoutMs`、`maxBytes`。
 * **`settings.*` 端点载荷**：接受任意 JSON 对象（≤1 MiB），原样存取，不做 schema 校验；文档化的键有 `hiddenEntries`、`quizHistory`、`prefs`、`dataVersion`。`dataVersion` 由插件在每次写 `settings.json` 时维护，从 `1` 开始；读到比自身支持更高的值时拒绝启动。
 * **`templates.import` 的请求形态**：`{"content":"..."}`，内容是 markdown；`content` 为空时返回 `invalid_request`。不支持从宿主旧文件导入。
@@ -429,6 +429,7 @@ P4 是唯一不可拆的发布：删除宿主代码与加入官方条目必须�
 * 侧车从 spawn 到 `/health` 200 目标 1 秒内。宿主单次探测 700 ms 超时加 100 ms 间隔、最多 50 次尝试（`plugin_sidecar.rs:194-221`），最坏约 40 秒；因此窗口必须先开并显示加载态，用户不会面对一段空白等待。这是代码推导值，P0 用真实待办包复测并记录。
 * 90 秒模型调用期间，桌宠交互不阻塞；`job.status` 轮询间隔 500 毫秒且响应小于 4 KiB，结果走 `job.result` 一次取回；取消 1 秒内生效并释放连接与线程。
 * 单次响应默认上限 1 MiB；具体以每个端点在清单里的声明为准（`snapshot` 8 MiB、`insights`/`job.result` 16 MiB、`templates.export`/`import` 4 MiB）。宿主按声明执行，侧车也按同一张表自检；超过声明上限一律整体失败，不静默截断。30 天 insights 真实体积由 P0 spike 测量：若超过 8 MiB，在下一版加分页，不阻塞本次。
+* `insights` 必须在 SQL 侧聚合，只把汇总与裁剪后的证据片段放进响应。P0 实测本机 30 天的 `part` 原始文本约 580 MiB、17 万行；把明细全量读进内存会撑爆侧车，也会让响应远超上限。
 * 16 MiB 的 JSON 仍是一次性穿过 IPC 进入 webview，峰值内存约为响应大小的数倍。P0 记录宿主 webview 进程的峰值 RSS；超过响应大小 3 倍就在下一版改为 `job.result` 带 `offset` 分块取回。
 
 ### 兼容与回滚
