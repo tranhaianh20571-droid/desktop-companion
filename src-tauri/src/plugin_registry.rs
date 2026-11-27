@@ -117,7 +117,29 @@ pub struct SidecarManifest {
     #[serde(default)]
     pub lifecycle: String,
     #[serde(default)]
+    pub limits: SidecarLimits,
+    #[serde(default)]
     pub endpoints: Vec<SidecarEndpoint>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarLimits {
+    /// Maximum concurrent `sidecar.call` requests; the health probe is exempt.
+    #[serde(default = "default_max_in_flight")]
+    pub max_in_flight: usize,
+}
+
+fn default_max_in_flight() -> usize {
+    2
+}
+
+impl Default for SidecarLimits {
+    fn default() -> Self {
+        Self {
+            max_in_flight: default_max_in_flight(),
+        }
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -194,9 +216,33 @@ pub struct PluginView {
     pub menu_icon: Option<String>,
     #[serde(default)]
     pub default_window: Option<String>,
+    /// `contributes.menu.window`; the pet menu opens this window when present.
+    #[serde(default)]
+    pub menu_window: Option<String>,
+    /// False when `engines.pet` does not match the running host.
+    pub compatible: bool,
+    #[serde(default)]
+    pub reason: Option<String>,
     #[serde(default)]
     pub previous_version: Option<String>,
     pub settings_entries: Vec<EntryView>,
+}
+
+fn compatibility(manifest: &PluginManifest) -> (bool, Option<String>) {
+    let host = env!("CARGO_PKG_VERSION");
+    let Ok(requirement) = semver::VersionReq::parse(&manifest.engines.pet) else {
+        return (false, Some("engines.pet is not a semver range".into()));
+    };
+    match semver::Version::parse(host) {
+        Ok(version) if requirement.matches(&version) => (true, None),
+        _ => (
+            false,
+            Some(format!(
+                "需要桌宠 {}，当前 {}",
+                manifest.engines.pet, host
+            )),
+        ),
+    }
 }
 
 fn now_seconds() -> u64 {
@@ -334,6 +380,23 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
             }
         }
     }
+    if let Some(window) = manifest
+        .contributes
+        .menu
+        .get("window")
+        .and_then(Value::as_str)
+    {
+        if !manifest
+            .contributes
+            .windows
+            .iter()
+            .any(|entry| entry.id == window)
+        {
+            return Err(format!(
+                "contributes.menu.window is not a declared window: {window}"
+            ));
+        }
+    }
     if let Some(sidecar) = &manifest.sidecar {
         if !safe_relative(&sidecar.command) {
             return Err("sidecar.command must be a safe relative path".into());
@@ -346,6 +409,9 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
             && sidecar.lifecycle != "pet"
         {
             return Err("sidecar.lifecycle must be window or pet".into());
+        }
+        if sidecar.limits.max_in_flight == 0 || sidecar.limits.max_in_flight > 8 {
+            return Err("sidecar.limits.maxInFlight must be between 1 and 8".into());
         }
         let mut ids = std::collections::HashSet::new();
         for endpoint in &sidecar.endpoints {
@@ -762,6 +828,7 @@ pub fn view(plugin: &InstalledPlugin) -> PluginView {
             .filter(|previous| versions.join(&previous.version).is_dir())
             .map(|previous| previous.version)
     });
+    let (compatible, reason) = compatibility(&plugin.manifest);
     PluginView {
         id: plugin.manifest.id.clone(),
         name: plugin.manifest.name.clone(),
@@ -770,6 +837,13 @@ pub fn view(plugin: &InstalledPlugin) -> PluginView {
         installed_at: plugin.current.installed_at,
         entry_ui: plugin.manifest.entry.ui.clone(),
         default_window: window_ids.first().cloned(),
+        menu_window: menu
+            .get("window")
+            .and_then(Value::as_str)
+            .filter(|window| window_ids.iter().any(|id| id == window))
+            .map(str::to_string),
+        compatible,
+        reason,
         window_ids,
         has_sidecar: plugin.manifest.sidecar.is_some(),
         menu_label,
@@ -872,6 +946,29 @@ mod tests {
               "contributes": {{ "windows": [{{ "id": "main", "title": "Main", "width": 600, "height": 400 }}], {contributes} }}
             }}"#
         )
+    }
+
+    #[test]
+    fn menu_window_must_be_declared() {
+        let manifest = manifest_with(r#""menu": { "label": "Hello", "window": "missing" }"#);
+        let parsed: PluginManifest = serde_json::from_str(&manifest).unwrap();
+        assert!(validate_manifest(&parsed).is_err());
+    }
+
+    #[test]
+    fn sidecar_in_flight_limit_is_bounded() {
+        let manifest = r#"{
+          "schemaVersion": 1,
+          "id": "com.example.hello",
+          "name": "Hello",
+          "version": "0.1.0",
+          "engines": { "pet": ">=0.1.0, <0.2.0", "api": 1 },
+          "entry": { "ui": "ui/index.html" },
+          "contributes": { "windows": [{ "id": "main", "title": "Main", "width": 600, "height": 400 }] },
+          "sidecar": { "command": "bin/x.exe", "limits": { "maxInFlight": 0 } }
+        }"#;
+        let parsed: PluginManifest = serde_json::from_str(manifest).unwrap();
+        assert!(validate_manifest(&parsed).is_err());
     }
 
     #[test]

@@ -37,7 +37,7 @@ describe('插件商店', () => {
     vi.mocked(pluginApi.list).mockResolvedValue([{
       id: 'com.desktopcompanion.todo', name: '待办', version: '0.4.0', source: 'official',
       installedAt: 0, entryUi: 'ui/index.html', windowIds: ['popup', 'management'],
-      hasSidecar: true, menuLabel: '待办', menuOrder: 10, menuIcon: null, settingsEntries: [], defaultWindow: 'popup',
+      hasSidecar: true, menuLabel: '待办', menuOrder: 10, menuIcon: null, settingsEntries: [], defaultWindow: 'popup', compatible: true,
     }])
     render(<PluginStoreView />)
     await screen.findByText('官方收录')
@@ -54,7 +54,7 @@ describe('插件商店', () => {
     vi.mocked(pluginApi.list).mockResolvedValue([{
       id: 'com.desktopcompanion.todo', name: '待办', version: '0.3.0', source: 'local',
       installedAt: 0, entryUi: 'ui/index.html', windowIds: ['popup', 'management'],
-      hasSidecar: true, menuLabel: '待办', menuOrder: 10, menuIcon: null, settingsEntries: [], defaultWindow: 'popup',
+      hasSidecar: true, menuLabel: '待办', menuOrder: 10, menuIcon: null, settingsEntries: [], defaultWindow: 'popup', compatible: true,
       previousVersion: '0.4.0',
     }])
     render(<PluginStoreView />)

@@ -28,6 +28,11 @@ pub struct Session {
     plugin_id: String,
 }
 
+/// Plugin package documents get this policy. `connect-src` must include
+/// `http://ipc.localhost`: that is the origin Windows WebView2 uses for
+/// `__TAURI_INTERNALS__.invoke`, the only way a plugin page reaches the host.
+const PLUGIN_CSP: &str = "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: asset: http://asset.localhost; connect-src 'self' ipc: http://ipc.localhost; object-src 'none'; base-uri 'none'";
+
 #[derive(Default)]
 pub struct PluginState(pub Mutex<HashMap<String, Session>>);
 
@@ -201,6 +206,7 @@ fn sidecar_spec(
         data_dir: base.join("data"),
         log_file: base.join("logs").join("sidecar.log"),
         endpoints: sidecar.endpoints.clone(),
+        max_in_flight: sidecar.limits.max_in_flight.clamp(1, 8),
     }))
 }
 
@@ -465,9 +471,7 @@ pub fn open_plugin_window(
         .find(|window| window.id == window_id)
         .ok_or_else(|| format!("window not found: {window_id}"))?;
 
-    if let Some(spec) = sidecar_spec(app, &plugin)? {
-        plugin_sidecar::ensure(app, &spec)?;
-    }
+    let sidecar = sidecar_spec(app, &plugin)?;
 
     let is_popup = window.role.as_deref() == Some("popup");
     let placement = if is_popup {
@@ -498,6 +502,11 @@ pub fn open_plugin_window(
             plugin_id.to_string(),
             window_id.to_string(),
         );
+        if let Some(spec) = &sidecar {
+            if let Err(error) = plugin_sidecar::ensure(app, spec) {
+                log_window(app, &format!("window {label} sidecar ensure failed: {error}"));
+            }
+        }
         return Ok(label);
     }
 
@@ -581,6 +590,11 @@ pub fn open_plugin_window(
                 plugin_id.to_string(),
                 window_id.to_string(),
             );
+            if let Some(spec) = &sidecar {
+                if let Err(error) = plugin_sidecar::ensure(app, spec) {
+                    log_window(app, &format!("window {label} sidecar ensure failed: {error}"));
+                }
+            }
             Ok(label)
         }
         Err(error) => {
@@ -672,7 +686,20 @@ pub fn plugin_rollback(app: AppHandle, plugin_id: String) -> Result<PluginView, 
 }
 
 #[tauri::command]
-pub fn plugin_rpc(
+pub async fn plugin_rpc(
+    window: WebviewWindow,
+    token: String,
+    method: String,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    // Sidecar calls block on reqwest; keep them off the command thread so a
+    // long endpoint cannot freeze other plugin windows or the pet.
+    tauri::async_runtime::spawn_blocking(move || plugin_rpc_blocking(window, token, method, params))
+        .await
+        .map_err(|error| error.to_string())?
+}
+
+fn plugin_rpc_blocking(
     window: WebviewWindow,
     token: String,
     method: String,
@@ -753,6 +780,20 @@ pub fn plugin_rpc(
                 .ok_or_else(|| "sidecar.call requires endpointId".to_string())?;
             let args = params.get("params").cloned().unwrap_or_else(|| json!({}));
             plugin_sidecar::call(&window.app_handle(), &plugin_id, endpoint_id, args)
+        }
+        "sidecar.restart" => {
+            let app = window.app_handle();
+            let plugin = plugin_registry::resolve(&app, &plugin_id)?;
+            match sidecar_spec(&app, &plugin)? {
+                Some(spec) => plugin_sidecar::restart(&app, &spec)
+                    .map(|_| json!({ "ok": true }))
+                    .map_err(|error| plugin_sidecar::rpc_error("not_running", &error, false)),
+                None => Err(plugin_sidecar::rpc_error(
+                    "not_running",
+                    "plugin has no sidecar",
+                    false,
+                )),
+            }
         }
         _ => Err(format!("unsupported plugin method: {method}")),
     }
@@ -851,6 +892,7 @@ pub fn protocol(app: &AppHandle, request: http::Request<Vec<u8>>) -> http::Respo
                     return http::Response::builder()
                         .status(200)
                         .header("content-type", plugin_registry::content_type(&file))
+                        .header("content-security-policy", PLUGIN_CSP)
                         .body(bytes)
                         .unwrap();
                 }
@@ -885,6 +927,7 @@ pub fn protocol(app: &AppHandle, request: http::Request<Vec<u8>>) -> http::Respo
                 return http::Response::builder()
                     .status(200)
                     .header("content-type", plugin_registry::content_type(&rest))
+                    .header("content-security-policy", PLUGIN_CSP)
                     .body(bytes)
                     .unwrap();
             }

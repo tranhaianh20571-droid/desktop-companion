@@ -1,11 +1,11 @@
 use crate::plugin_registry::SidecarEndpoint;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{json, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
@@ -30,6 +30,7 @@ pub struct SidecarSpec {
     pub data_dir: PathBuf,
     pub log_file: PathBuf,
     pub endpoints: Vec<SidecarEndpoint>,
+    pub max_in_flight: usize,
 }
 
 pub(crate) struct Sidecar {
@@ -39,10 +40,27 @@ pub(crate) struct Sidecar {
     port: u16,
     health_path: String,
     endpoints: Vec<SidecarEndpoint>,
+    max_in_flight: usize,
 }
 
 #[derive(Default)]
-pub struct SidecarState(pub(crate) Mutex<HashMap<String, Sidecar>>);
+pub struct SidecarState(
+    pub(crate) Mutex<HashMap<String, Sidecar>>,
+    pub(crate) Mutex<HashSet<String>>,
+    pub(crate) Mutex<HashMap<String, usize>>,
+    pub(crate) Mutex<HashMap<String, String>>,
+);
+
+/// Sidecar and transport errors travel as a JSON string in the command error
+/// channel, so old plugins that only print the message keep working while the
+/// new transport can parse `code`/`retryable`.
+pub(crate) fn rpc_error(code: &str, message: &str, retryable: bool) -> String {
+    json!({ "code": code, "message": message, "retryable": retryable }).to_string()
+}
+
+fn code_retryable(code: &str) -> bool {
+    matches!(code, "timeout" | "refused" | "busy" | "database_missing" | "database_busy" | "upstream_error")
+}
 
 fn free_port() -> Result<u16, String> {
     let listener = TcpListener::bind("127.0.0.1:0").map_err(|error| error.to_string())?;
@@ -136,6 +154,18 @@ fn build_args(spec: &SidecarSpec, port: u16) -> Vec<String> {
         .collect()
 }
 
+const HOST_LOG_LIMIT: u64 = 4 * 1024 * 1024;
+
+/// The host captures the child's stdout/stderr into its own file. The sidecar
+/// keeps writing its own `${logFile}`, so the two never share a handle.
+fn rotate_host_log(path: &Path) {
+    if fs::metadata(path).map(|meta| meta.len() > HOST_LOG_LIMIT).unwrap_or(false) {
+        let rotated = path.with_extension("log.1");
+        let _ = fs::remove_file(&rotated);
+        let _ = fs::rename(path, rotated);
+    }
+}
+
 fn start(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
     if !spec.command.is_file() {
         return Err(format!("sidecar command missing: {}", spec.command.display()));
@@ -144,6 +174,16 @@ fn start(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
     if let Some(parent) = spec.log_file.parent() {
         fs::create_dir_all(parent).map_err(|error| error.to_string())?;
     }
+    let host_log = spec.log_file.with_file_name("host-stdio.log");
+    rotate_host_log(&host_log);
+    let stdout = fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&host_log)
+        .map_err(|error| format!("host log open failed: {error}"))?;
+    let stderr = stdout
+        .try_clone()
+        .map_err(|error| format!("host log clone failed: {error}"))?;
     let port = free_port()?;
     let python = std::env::var("PYTHON").unwrap_or_else(|_| "python.exe".to_string());
     let is_python = spec
@@ -166,8 +206,8 @@ fn start(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
     command
         .args(build_args(spec, port))
         .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
+        .stdout(Stdio::from(stdout))
+        .stderr(Stdio::from(stderr));
 
     let mut child = command
         .spawn()
@@ -209,6 +249,7 @@ fn start(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
                             port,
                             health_path: spec.health_path.clone(),
                             endpoints: spec.endpoints.clone(),
+                            max_in_flight: spec.max_in_flight,
                         },
                     );
                 return Ok(());
@@ -227,6 +268,7 @@ fn start(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
         port,
         health_path: spec.health_path.clone(),
         endpoints: spec.endpoints.clone(),
+        max_in_flight: spec.max_in_flight,
     };
     stop_sidecar(&mut failed);
     Err(format!("sidecar health failed: {last}"))
@@ -247,28 +289,83 @@ pub fn ensure(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
         }
         should
     };
-    if should_start {
-        start(app, spec)
-    } else {
-        Ok(())
+    if !should_start {
+        return Ok(());
     }
+    {
+        let state = app.state::<SidecarState>();
+        if let Ok(mut starting) = state.1.lock() {
+            starting.insert(spec.plugin_id.clone());
+        };
+    }
+    let result = start(app, spec);
+    let state = app.state::<SidecarState>();
+    if let Ok(mut starting) = state.1.lock() {
+        starting.remove(&spec.plugin_id);
+    };
+    if let Ok(mut errors) = state.3.lock() {
+        match &result {
+            Ok(()) => {
+                errors.remove(&spec.plugin_id);
+            }
+            Err(error) => {
+                errors.insert(spec.plugin_id.clone(), error.clone());
+            }
+        }
+    };
+    result
 }
 
 pub fn status(app: &AppHandle, plugin_id: &str) -> Result<Value, String> {
     let state = app.state::<SidecarState>();
+    let starting = state
+        .1
+        .lock()
+        .map(|set| set.contains(plugin_id))
+        .unwrap_or(false);
+    let last_error = state
+        .3
+        .lock()
+        .ok()
+        .and_then(|errors| errors.get(plugin_id).cloned());
     let mut map = state.0.lock().map_err(|_| "sidecar state poisoned")?;
     match map.get_mut(plugin_id) {
         Some(sidecar) => match sidecar.child.try_wait() {
             Ok(None) => Ok(json!({
                 "running": true,
+                "state": "running",
                 "plugin_id": plugin_id,
                 "pid": sidecar.child.id(),
                 "port": sidecar.port,
+                "lastError": last_error,
             })),
-            _ => Ok(json!({ "running": false, "plugin_id": plugin_id })),
+            _ => Ok(json!({
+                "running": false,
+                "state": if starting { "starting" } else { "stopped" },
+                "plugin_id": plugin_id,
+                "lastError": last_error,
+            })),
         },
-        None => Ok(json!({ "running": false, "plugin_id": plugin_id })),
+        None => Ok(json!({
+            "running": false,
+            "state": if starting { "starting" } else { "stopped" },
+            "plugin_id": plugin_id,
+            "lastError": last_error,
+        })),
     }
+}
+
+/// Stop the running sidecar and start it again. The UI retry path calls this
+/// instead of closing and reopening a window.
+pub fn restart(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
+    {
+        let state = app.state::<SidecarState>();
+        let mut map = state.0.lock().map_err(|_| "sidecar state poisoned")?;
+        if let Some(mut sidecar) = map.remove(&spec.plugin_id) {
+            stop_sidecar(&mut sidecar);
+        }
+    }
+    ensure(app, spec)
 }
 
 pub fn health(app: &AppHandle, plugin_id: &str) -> Result<Value, String> {
@@ -293,55 +390,140 @@ pub fn call(
     endpoint_id: &str,
     params: Value,
 ) -> Result<Value, String> {
-    let (port, token, endpoint) = {
+    let (port, token, endpoint, max_in_flight, exempt) = {
         let state = app.state::<SidecarState>();
-        let map = state.0.lock().map_err(|_| "sidecar state poisoned")?;
-        let sidecar = map
-            .get(plugin_id)
-            .ok_or_else(|| format!("sidecar is not running: {plugin_id}"))?;
+        let map = state.0.lock().map_err(|_| rpc_error("not_running", "sidecar state poisoned", false))?;
+        let sidecar = map.get(plugin_id).ok_or_else(|| {
+            rpc_error("not_running", &format!("sidecar is not running: {plugin_id}"), false)
+        })?;
         let endpoint = sidecar
             .endpoints
             .iter()
             .find(|endpoint| endpoint.id == endpoint_id)
             .cloned()
-            .ok_or_else(|| format!("endpoint not allowed: {endpoint_id}"))?;
-        (sidecar.port, sidecar.token.clone(), endpoint)
+            .ok_or_else(|| {
+                rpc_error(
+                    "endpoint_not_allowed",
+                    &format!("endpoint not allowed: {endpoint_id}"),
+                    false,
+                )
+            })?;
+        let exempt = endpoint.path == sidecar.health_path;
+        (
+            sidecar.port,
+            sidecar.token.clone(),
+            endpoint,
+            sidecar.max_in_flight.max(1),
+            exempt,
+        )
     };
 
-    let mut path = endpoint.path.clone();
-    if let Some(id) = params.get("id").and_then(Value::as_str) {
-        if !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
-            return Err("invalid endpoint id parameter".into());
+    if !exempt {
+        let state = app.state::<SidecarState>();
+        let mut counts = state
+            .2
+            .lock()
+            .map_err(|_| rpc_error("not_running", "sidecar state poisoned", false))?;
+        let count = counts.entry(plugin_id.to_string()).or_insert(0);
+        if *count >= max_in_flight {
+            return Err(rpc_error("busy", "too many in-flight requests", true));
         }
-        path = path.replace("{id}", id);
+        *count += 1;
+    }
+
+    let result = call_inner(port, &token, &endpoint, params);
+
+    if !exempt {
+        let state = app.state::<SidecarState>();
+        if let Ok(mut counts) = state.2.lock() {
+            if let Some(count) = counts.get_mut(plugin_id) {
+                *count = count.saturating_sub(1);
+            }
+        };
+    }
+    result
+}
+
+fn call_inner(
+    port: u16,
+    token: &str,
+    endpoint: &SidecarEndpoint,
+    params: Value,
+) -> Result<Value, String> {
+    let uses_path_id = endpoint.path.contains("{id}");
+    let mut path = endpoint.path.clone();
+    if uses_path_id {
+        if let Some(id) = params.get("id").and_then(Value::as_str) {
+            if !id.chars().all(|ch| ch.is_ascii_alphanumeric() || ch == '-' || ch == '_') {
+                return Err(rpc_error("invalid_request", "invalid endpoint id parameter", false));
+            }
+            path = path.replace("{id}", id);
+        }
     }
 
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_millis(endpoint.timeout_ms))
         .build()
-        .map_err(|error| error.to_string())?;
+        .map_err(|error| rpc_error("transport", &error.to_string(), false))?;
     let url = format!("http://127.0.0.1:{port}{path}");
     let mut request = if endpoint.method == "POST" {
         let mut body = params.clone();
-        if let Some(object) = body.as_object_mut() {
-            object.remove("id");
+        // Only a declared `{id}` path consumes the id; other endpoints keep the
+        // body intact (the preview id in `ai.send` used to disappear here).
+        if uses_path_id {
+            if let Some(object) = body.as_object_mut() {
+                object.remove("id");
+            }
         }
         client.post(url).json(&body)
     } else {
         client.get(url)
     };
     request = request.header("X-Token", token);
-    let response = request.send().map_err(|error| error.to_string())?;
+    let response = request.send().map_err(|error| {
+        let code = if error.is_timeout() {
+            "timeout"
+        } else if error.is_connect() {
+            "refused"
+        } else {
+            "transport"
+        };
+        rpc_error(code, &error.to_string(), code_retryable(code))
+    })?;
     let status = response.status();
-    let bytes = response.bytes().map_err(|error| error.to_string())?;
+    let bytes = response
+        .bytes()
+        .map_err(|error| rpc_error("transport", &error.to_string(), false))?;
     if bytes.len() > endpoint.max_bytes {
-        return Err(format!("sidecar response exceeds {} bytes", endpoint.max_bytes));
+        return Err(rpc_error(
+            "invalid_response",
+            &format!("sidecar response exceeds {} bytes", endpoint.max_bytes),
+            false,
+        ));
     }
     if !status.is_success() {
         let text = String::from_utf8_lossy(&bytes);
-        return Err(format!("sidecar HTTP {status}: {}", text.chars().take(300).collect::<String>()));
+        let body = serde_json::from_slice::<Value>(&bytes).ok();
+        let code = body
+            .as_ref()
+            .and_then(|value| value.get("error"))
+            .and_then(Value::as_str)
+            .unwrap_or("upstream_error");
+        let message = body
+            .as_ref()
+            .and_then(|value| value.get("message"))
+            .and_then(Value::as_str)
+            .map(str::to_string)
+            .unwrap_or_else(|| text.chars().take(300).collect());
+        return Err(rpc_error(code, &message, code_retryable(code)));
     }
-    serde_json::from_slice(&bytes).map_err(|error| format!("sidecar JSON: {error}"))
+    serde_json::from_slice(&bytes).map_err(|error| {
+        rpc_error(
+            "invalid_response",
+            &format!("sidecar JSON: {error}"),
+            false,
+        )
+    })
 }
 
 pub struct ProxyResponse {
@@ -425,5 +607,104 @@ pub fn stop_all(app: &AppHandle) {
         if let Some(mut sidecar) = sidecars.remove(&key) {
             stop_sidecar(&mut sidecar);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::io::Read;
+    use std::net::TcpListener;
+
+    fn endpoint(path: &str) -> SidecarEndpoint {
+        SidecarEndpoint {
+            id: "test".into(),
+            method: "POST".into(),
+            path: path.into(),
+            timeout_ms: 5_000,
+            max_bytes: 1 << 20,
+        }
+    }
+
+    /// Minimal one-shot HTTP server: returns a fixed response and the raw request.
+    fn serve_once(status: &'static str, body: &'static str) -> (u16, std::thread::JoinHandle<String>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = Vec::new();
+            let mut chunk = [0u8; 1024];
+            loop {
+                let n = stream.read(&mut chunk).unwrap_or(0);
+                if n == 0 {
+                    break;
+                }
+                buf.extend_from_slice(&chunk[..n]);
+                if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                    let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                    let len = head
+                        .lines()
+                        .find_map(|line| {
+                            line.to_ascii_lowercase()
+                                .strip_prefix("content-length:")
+                                .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                        })
+                        .unwrap_or(0);
+                    if buf.len() >= pos + 4 + len {
+                        break;
+                    }
+                }
+            }
+            let response = format!(
+                "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+            let _ = stream.write_all(response.as_bytes());
+            String::from_utf8_lossy(&buf).to_string()
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn rpc_error_is_structured_json() {
+        let value: Value = serde_json::from_str(&rpc_error("busy", "slow down", true)).unwrap();
+        assert_eq!(value["code"], "busy");
+        assert_eq!(value["message"], "slow down");
+        assert_eq!(value["retryable"], true);
+        assert!(code_retryable("timeout"));
+        assert!(!code_retryable("invalid_request"));
+    }
+
+    #[test]
+    fn path_without_placeholder_keeps_id_in_body() {
+        let (port, server) = serve_once("200 OK", r#"{"ok":true}"#);
+        let result = call_inner(port, "tok", &endpoint("/api/echo"), json!({"id": "abc", "x": 1}));
+        assert!(result.is_ok());
+        let request = server.join().unwrap();
+        assert!(request.contains("\"id\":\"abc\""), "request: {request}");
+    }
+
+    #[test]
+    fn path_with_placeholder_replaces_and_drops_body_id() {
+        let (port, server) = serve_once("200 OK", r#"{"ok":true}"#);
+        let result = call_inner(port, "tok", &endpoint("/api/items/{id}"), json!({"id": "abc", "x": 1}));
+        assert!(result.is_ok());
+        let request = server.join().unwrap();
+        assert!(request.starts_with("POST /api/items/abc "), "request: {request}");
+        assert!(!request.contains("\"id\":\"abc\""), "request: {request}");
+    }
+
+    #[test]
+    fn sidecar_error_body_maps_to_code() {
+        let (port, server) = serve_once(
+            "500 Internal Server Error",
+            r#"{"error":"busy","message":"too many"}"#,
+        );
+        let error = call_inner(port, "tok", &endpoint("/api/x"), json!({})).unwrap_err();
+        let value: Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(value["code"], "busy");
+        assert_eq!(value["message"], "too many");
+        assert_eq!(value["retryable"], true);
+        server.join().ok();
     }
 }

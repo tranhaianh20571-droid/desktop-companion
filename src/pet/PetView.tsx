@@ -181,6 +181,7 @@ export function PetView({ config, onConfigChange }: Props) {
     }
   }
   const settingsRows = [...installedPlugins]
+    .filter((plugin) => plugin.compatible !== false)
     .sort((a, b) => a.menuOrder - b.menuOrder || a.name.localeCompare(b.name))
     .flatMap((plugin) => plugin.settingsEntries.map((entry) => ({ plugin, entry })))
     .sort((a, b) => a.entry.order - b.entry.order || a.plugin.menuOrder - b.plugin.menuOrder || a.plugin.name.localeCompare(b.plugin.name))
@@ -192,7 +193,7 @@ export function PetView({ config, onConfigChange }: Props) {
       open: () => { void openSettingsEntry(plugin.id, entry.window) },
     }))
   const openManifestPlugin = async (plugin: PluginInfo) => {
-    const windowId = plugin.defaultWindow ?? plugin.windowIds[0]
+    const windowId = plugin.menuWindow ?? plugin.defaultWindow ?? plugin.windowIds[0]
     if (!windowId) {
       say('这个插件没有可打开的窗口。')
       return
@@ -213,7 +214,7 @@ export function PetView({ config, onConfigChange }: Props) {
     }
   }
   const pluginItems: MenuItem[] = [...installedPlugins]
-    .filter((plugin) => plugin.windowIds.length > 0)
+    .filter((plugin) => plugin.compatible !== false && plugin.windowIds.length > 0)
     .sort((a, b) => a.menuOrder - b.menuOrder || a.name.localeCompare(b.name))
     .map((plugin) => ({
       id: `manifest-${plugin.id}`,

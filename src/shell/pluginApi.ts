@@ -28,6 +28,11 @@ export interface PluginInfo {
   /** 插件自带菜单图标的 data URL；没提供时为 null，前端用默认图标。 */
   menuIcon: string | null
   defaultWindow: string | null
+  /** `contributes.menu.window`；有这个值时菜单打开它，否则用 defaultWindow。 */
+  menuWindow?: string | null
+  /** `engines.pet` 与当前宿主不匹配时为 false，菜单不显示该插件。 */
+  compatible: boolean
+  reason?: string | null
   previousVersion?: string | null
   settingsEntries: PluginSettingsEntry[]
 }
