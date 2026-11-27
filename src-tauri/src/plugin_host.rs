@@ -779,7 +779,22 @@ fn plugin_rpc_blocking(
                 .and_then(Value::as_str)
                 .ok_or_else(|| "sidecar.call requires endpointId".to_string())?;
             let args = params.get("params").cloned().unwrap_or_else(|| json!({}));
-            plugin_sidecar::call(&window.app_handle(), &plugin_id, endpoint_id, args)
+            let app = window.app_handle();
+            match plugin_sidecar::call(&app, &plugin_id, endpoint_id, args.clone()) {
+                // The window opens before the sidecar is ready, so the first
+                // call from a plugin page may arrive too early. Start it once
+                // and retry instead of surfacing `not_running` to the UI.
+                Err(error) if error.contains("\"not_running\"") => {
+                    if let Ok(plugin) = plugin_registry::resolve(&app, &plugin_id) {
+                        if let Some(spec) = sidecar_spec(&app, &plugin)? {
+                            plugin_sidecar::ensure(&app, &spec)?;
+                            return plugin_sidecar::call(&app, &plugin_id, endpoint_id, args);
+                        }
+                    }
+                    Err(error)
+                }
+                other => other,
+            }
         }
         "sidecar.restart" => {
             let app = window.app_handle();
