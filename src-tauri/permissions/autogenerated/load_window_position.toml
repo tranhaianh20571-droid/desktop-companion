@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-load-window-position"
+description = "Enables the load_window_position command without any pre-configured scope."
+commands.allow = ["load_window_position"]
+
+[[permission]]
+identifier = "deny-load-window-position"
+description = "Denies the load_window_position command without any pre-configured scope."
+commands.deny = ["load_window_position"]

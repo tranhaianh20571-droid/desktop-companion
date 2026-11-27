@@ -1,0 +1,7 @@
+{
+  "$schema": "../gen/schemas/desktop-schema.json",
+  "identifier": "plugins",
+  "description": "Plugin webviews may only call plugin_rpc; no host commands.",
+  "windows": ["plugin-*"],
+  "permissions": ["allow-plugin-rpc"]
+}

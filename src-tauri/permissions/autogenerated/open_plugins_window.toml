@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-plugins-window"
+description = "Enables the open_plugins_window command without any pre-configured scope."
+commands.allow = ["open_plugins_window"]
+
+[[permission]]
+identifier = "deny-open-plugins-window"
+description = "Denies the open_plugins_window command without any pre-configured scope."
+commands.deny = ["open_plugins_window"]

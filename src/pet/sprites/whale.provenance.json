@@ -1,0 +1,166 @@
+{
+  "schema_version": 1,
+  "created_at": "2026-11-17T11:14:19.097604+00:00",
+  "operation": "generate",
+  "provider": "https://deepkey.top/v1",
+  "model": "gpt-image-2.5-sunburst",
+  "request": {
+    "size": "1024x1024",
+    "quality": "high",
+    "output_format": "png",
+    "background": "transparent",
+    "n": 1
+  },
+  "prompt_file": "G:\\有趣的小项目\\待办创建\\desktop-companion\\src\\pet\\sprites\\whale.prompt.txt",
+  "prompt": "Use case: illustration-story\nAsset type: Original small desktop companion sprite and matching system tray icon.\nPrimary request: One adorable original baby whale, immediately recognizable as a whale when displayed at 64 to 96 pixels. Single character only, full body centered, facing left in a side view with a gentle three-quarter turn toward the viewer.\nSubject: A very round plump sky-blue to soft medium-blue whale with a large broad rounded head and no pointed snout, pale ice-blue / creamy white curved belly, two short little pectoral flippers, a clearly raised tail with two broad whale flukes on the right. One visible small black eye with a tiny white glint, a simple friendly curved smile. Two or three simple small blue water droplets just above the blowhole.\nStyle/medium: Refined simple 2D illustration with gentle soft volume, clean smooth contour, minimal broad shading, polished cohesive friendly character design. Bold clear silhouette, legible facial details and flukes at tiny desktop icon scale.\nComposition/framing: Square 1024x1024 canvas. Entire character including water drops and tail fits inside the canvas, centered, occupying approximately 85 percent of canvas width, a small safe transparent margin on every side. Whale body visually substantial and round. Compact water droplets stay close to the back.\nColor palette: Soft sky blue and gentle medium blue body, very light icy blue to creamy white belly. Minimal navy details. Subtle restrained shading.\nBackground: Actual fully transparent RGBA alpha background. Empty surrounding pixels must have alpha zero. Preserve antialiased transparent edges. Do not paint any background.\nConstraints: Original cute whale character. No text, no watermark, no logo, no border, no frame, no checkerboard, no white background, no scenery, no sea or water surface, no floor, no ground shadow, no decorative objects. Not a dolphin, no elongated dolphin beak, not a fish, no fish scales or fish tail, no dorsal shark fin. Single whale only; no duplicates, no collage, no character sheet. No sparkle accents apart from the two or three blowhole droplets.\n",
+  "source_alpha": "Native provider RGBA retained with premultiplied-alpha resampling; no background removal or color keying performed.",
+  "provider_original": {
+    "path": "G:\\有趣的小项目\\待办创建\\desktop-companion\\nh-tmp\\whale-assets-20261117-191115\\whale-provider-original.png",
+    "size": [
+      1254,
+      1254
+    ],
+    "bytes": 837577,
+    "sha256": "6245dd660af8773786cc69a43b824e390db6ab2dfd0c20bcedfdc37cda03075a"
+  },
+  "normalization": "Provider returned 1254x1254 for 1024x1024 request. Entire source canvas resampled without cropping, centered on a 1024x1024 transparent canvas to achieve visible subject width about 85 percent. Alpha>=128 used only to measure scale, never to remove pixels.",
+  "derived_assets": "PNG tray icons resampled from the same whale using premultiplied-alpha Lanczos. ICO contains 16,24,32,48,64 pixel RGBA PNG frames.",
+  "previous_icons_backup": "G:\\有趣的小项目\\待办创建\\desktop-companion\\nh-tmp\\whale-assets-20261117-191115\\previous-icons",
+  "validation": "Imagegen PNG chunk/CRC/zlib validation and Pillow full decode; alpha histogram, transparent corners, dimensions, ICO frame decode.",
+  "visual_review": "Read requested; this session reports image input omitted because selected model does not support image input. Semantic visual review is unavailable.",
+  "outputs": [
+    {
+      "path": "G:\\有趣的小项目\\待办创建\\desktop-companion\\src\\pet\\sprites\\whale.png",
+      "bytes": 396515,
+      "width": 1024,
+      "height": 1024,
+      "mode": "RGBA",
+      "sha256": "5d63144d800f3e16a3c2560a2d50a7988f10c89fcab4be7ee0f7b46d3c9b6f2c",
+      "alpha_min": 0,
+      "alpha_max": 255,
+      "fully_transparent_pixels": 731514,
+      "partially_transparent_pixels": 315349,
+      "fully_opaque_pixels": 1713,
+      "alpha_bounds": [
+        59,
+        94,
+        953,
+        947
+      ]
+    },
+    {
+      "path": "G:\\有趣的小项目\\待办创建\\desktop-companion\\src-tauri\\icons\\icon.png",
+      "bytes": 4618,
+      "width": 64,
+      "height": 64,
+      "mode": "RGBA",
+      "sha256": "0dee9fbcbb5edea1ce2448b69aa218f20b724117e36a8ee416443ece69afd3b8",
+      "alpha_min": 0,
+      "alpha_max": 255,
+      "fully_transparent_pixels": 2589,
+      "partially_transparent_pixels": 1384,
+      "fully_opaque_pixels": 123,
+      "alpha_bounds": [
+        2,
+        8,
+        62,
+        54
+      ]
+    },
+    {
+      "path": "G:\\有趣的小项目\\待办创建\\desktop-companion\\src-tauri\\icons\\32x32.png",
+      "bytes": 1770,
+      "width": 32,
+      "height": 32,
+      "mode": "RGBA",
+      "sha256": "5a179f0f0e620444910f8c9ebfbba7ab72a9a9e9503312e2ed5d361b8cec3243",
+      "alpha_min": 0,
+      "alpha_max": 255,
+      "fully_transparent_pixels": 580,
+      "partially_transparent_pixels": 386,
+      "fully_opaque_pixels": 58,
+      "alpha_bounds": [
+        0,
+        3,
+        32,
+        28
+      ]
+    },
+    {
+      "path": "G:\\有趣的小项目\\待办创建\\desktop-companion\\src-tauri\\icons\\icon.ico",
+      "bytes": 11581,
+      "width": 64,
+      "height": 64,
+      "mode": "RGBA",
+      "sha256": "bb11cbdaab130ffeba6921e1b638dd458dab17c1d9cd3ac204586df12799bdc5",
+      "alpha_min": 0,
+      "alpha_max": 255,
+      "fully_transparent_pixels": 2589,
+      "partially_transparent_pixels": 1384,
+      "fully_opaque_pixels": 123,
+      "alpha_bounds": [
+        2,
+        8,
+        62,
+        54
+      ],
+      "frames": [
+        {
+          "size": [
+            16,
+            16
+          ],
+          "mode": "RGBA",
+          "alpha_extrema": [
+            0,
+            255
+          ]
+        },
+        {
+          "size": [
+            24,
+            24
+          ],
+          "mode": "RGBA",
+          "alpha_extrema": [
+            0,
+            255
+          ]
+        },
+        {
+          "size": [
+            32,
+            32
+          ],
+          "mode": "RGBA",
+          "alpha_extrema": [
+            0,
+            255
+          ]
+        },
+        {
+          "size": [
+            48,
+            48
+          ],
+          "mode": "RGBA",
+          "alpha_extrema": [
+            0,
+            255
+          ]
+        },
+        {
+          "size": [
+            64,
+            64
+          ],
+          "mode": "RGBA",
+          "alpha_extrema": [
+            0,
+            255
+          ]
+        }
+      ]
+    }
+  ]
+}

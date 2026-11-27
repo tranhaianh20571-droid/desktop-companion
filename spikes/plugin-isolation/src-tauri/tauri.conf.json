@@ -1,0 +1,28 @@
+{
+  "$schema": "https://schema.tauri.app/config/2",
+  "productName": "Plugin Isolation Spike",
+  "version": "0.1.0",
+  "identifier": "com.desktopcompanion.spike.plugin-isolation",
+  "build": {
+    "frontendDist": "../dist"
+  },
+  "app": {
+    "withGlobalTauri": true,
+    "windows": [
+      {
+        "label": "control",
+        "title": "Control",
+        "url": "index.html",
+        "width": 320,
+        "height": 240,
+        "visible": false
+      }
+    ],
+    "security": {
+      "csp": "default-src 'self' ipc: http://ipc.localhost; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; connect-src 'self' ipc: http://ipc.localhost http://plugin.localhost"
+    }
+  },
+  "bundle": {
+    "active": false
+  }
+}

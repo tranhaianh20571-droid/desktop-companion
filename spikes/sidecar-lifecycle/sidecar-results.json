@@ -1,0 +1,22 @@
+﻿[
+    {
+        "test":  "kill-on-close",
+        "host_pid":  64184,
+        "child_pid":  66056,
+        "child_before":  true,
+        "child_after":  false,
+        "pass":  true
+    },
+    {
+        "test":  "graceful-shutdown",
+        "child_pid":  17296,
+        "exit_code":  0,
+        "child_after":  false,
+        "pass":  true
+    },
+    {
+        "test":  "restart-after-crash",
+        "attempts":  3,
+        "pass":  true
+    }
+]

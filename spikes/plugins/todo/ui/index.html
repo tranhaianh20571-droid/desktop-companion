@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<title>待办 · 桌面伙伴</title>
+<link rel="stylesheet" href="./todo.css">
+</head>
+<body>
+<header class="head">
+  <div>
+    <h1>待办</h1>
+    <p class="sub">本机插件 · 合成数据切片</p>
+  </div>
+  <span id="status" class="pill">连接中…</span>
+</header>
+
+<nav class="tabs" role="tablist">
+  <button type="button" class="tab active" data-tab="board" role="tab" aria-selected="true">看板</button>
+  <button type="button" class="tab" data-tab="migration" role="tab" aria-selected="false">迁移</button>
+</nav>
+
+<main>
+  <section id="board" class="panel">
+    <div class="stats">
+      <div class="stat"><span class="num" id="stat-open">—</span><span class="label">待处理</span></div>
+      <div class="stat"><span class="num" id="stat-done">—</span><span class="label">已完成</span></div>
+      <div class="stat"><span class="num" id="stat-overdue">—</span><span class="label">逾期</span></div>
+    </div>
+    <div id="list" class="list"></div>
+  </section>
+
+  <section id="migration" class="panel" hidden>
+    <div class="card">
+      <h2>从旧群务台迁移</h2>
+      <p class="muted">当前是合成数据切片，不会读取或写入真实群务台。正式迁移向导会显示源目录、待办数、媒体数和回滚入口。</p>
+      <div class="actions">
+        <button type="button" id="plan">读取迁移计划</button>
+        <button type="button" id="dry" class="primary">演练迁移</button>
+      </div>
+      <pre id="planout">尚未读取计划。</pre>
+    </div>
+  </section>
+
+  <p id="error" class="error" role="alert" hidden></p>
+</main>
+<script src="./todo.js"></script>
+</body>
+</html>

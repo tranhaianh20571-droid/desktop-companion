@@ -1,0 +1,1055 @@
+use crate::plugin_registry::{self, PluginView};
+use crate::plugin_sidecar::{self, SidecarSpec};
+use crate::surface::PetSurfaceState;
+use serde_json::{json, Value};
+use sha2::{Digest, Sha256};
+use std::collections::HashMap;
+use std::fs;
+use std::io::Write;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, OnceLock};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use tauri::{
+    AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+};
+
+#[cfg(windows)]
+use windows::Win32::Foundation::CloseHandle;
+#[cfg(windows)]
+use windows::Win32::System::Diagnostics::ToolHelp::{
+    CreateToolhelp32Snapshot, Process32FirstW, Process32NextW, PROCESSENTRY32W, TH32CS_SNAPPROCESS,
+};
+#[cfg(windows)]
+use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_TERMINATE};
+
+pub struct Session {
+    token: String,
+    plugin_id: String,
+}
+
+#[derive(Default)]
+pub struct PluginState(pub Mutex<HashMap<String, Session>>);
+
+static TOKEN_COUNTER: AtomicU64 = AtomicU64::new(1);
+
+fn hex(bytes: &[u8]) -> String {
+    bytes.iter().map(|byte| format!("{:02x}", byte)).collect()
+}
+
+fn plugin_hash(plugin_id: &str) -> String {
+    let digest = Sha256::digest(plugin_id.as_bytes());
+    hex(digest.as_slice())[..12].to_string()
+}
+
+fn new_token() -> String {
+    let nanos = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_nanos())
+        .unwrap_or_default();
+    let counter = TOKEN_COUNTER.fetch_add(1, Ordering::Relaxed);
+    let digest = Sha256::digest(format!("{}:{}:{}", nanos, std::process::id(), counter).as_bytes());
+    hex(digest.as_slice())
+}
+
+fn report_path(name: &str) -> PathBuf {
+    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../nh-tmp")
+        .join(name)
+}
+
+struct PopupPlacement {
+    x: i32,
+    y: i32,
+    height: f64,
+}
+
+fn clamp_popup_axis(origin: i64, size: u32, area_origin: i32, area_size: u32) -> i32 {
+    let low = i64::from(area_origin);
+    let high = low + i64::from(area_size.saturating_sub(size));
+    origin
+        .clamp(low, high)
+        .clamp(i32::MIN as i64, i32::MAX as i64) as i32
+}
+
+fn popup_placement(app: &AppHandle, width: f64, height: f64) -> Result<PopupPlacement, String> {
+    let pet = app
+        .get_webview_window("pet")
+        .ok_or_else(|| "pet window is unavailable".to_string())?;
+    let scale = pet.scale_factor().map_err(|error| error.to_string())?;
+    if !scale.is_finite() || scale <= 0.0 {
+        return Err("invalid pet scale factor".into());
+    }
+    // Anchor to the compact pet, not the current (possibly expanded) surface.
+    // This keeps the popup on the whale while the menu/settings/panel is open.
+    let compact = app
+        .state::<PetSurfaceState>()
+        .0
+        .lock()
+        .ok()
+        .and_then(|state| state.compact);
+    let (pet_x, pet_y, pet_width, pet_height) = if let Some(bounds) = compact {
+        (bounds.x, bounds.y, bounds.width, bounds.height)
+    } else {
+        let position = pet.outer_position().map_err(|error| error.to_string())?;
+        let size = pet.outer_size().map_err(|error| error.to_string())?;
+        (position.x, position.y, size.width, size.height)
+    };
+    let popup_width = (width * scale).round().max(1.0) as u32;
+    let requested_height = (height * scale).round().max(1.0) as u32;
+    let monitor = pet
+        .monitor_from_point(
+            f64::from(pet_x) + f64::from(pet_width) / 2.0,
+            f64::from(pet_y) + f64::from(pet_height) / 2.0,
+        )
+        .map_err(|error| error.to_string())?
+        .or(pet.current_monitor().map_err(|error| error.to_string())?)
+        .or(pet.primary_monitor().map_err(|error| error.to_string())?)
+        .ok_or_else(|| "no monitor available for popup".to_string())?;
+    let area = monitor.work_area();
+    let area_x = area.position.x;
+    let area_y = area.position.y;
+    let area_width = area.size.width;
+    let area_height = area.size.height;
+    let overlap = (8.0 * scale).round() as i32;
+    let x = clamp_popup_axis(
+        i64::from(pet_x) + i64::from(pet_width) - i64::from(popup_width),
+        popup_width,
+        area_x,
+        area_width,
+    );
+    // The popup always sits above the pet. When the pet is close to the top of
+    // the work area, shrink the window instead of flipping it below the pet.
+    let min_height = (260.0 * scale).round().max(1.0) as u32;
+    let available_above = (i64::from(pet_y) - i64::from(area_y) + i64::from(overlap))
+        .max(1)
+        .min(i64::from(u32::MAX)) as u32;
+    let popup_height = requested_height
+        .min(available_above)
+        .max(min_height)
+        .min(area_height)
+        .max(1);
+    let y_origin = i64::from(pet_y) - i64::from(popup_height) + i64::from(overlap);
+    let y = clamp_popup_axis(y_origin, popup_height, area_y, area_height);
+    Ok(PopupPlacement {
+        x,
+        y,
+        height: f64::from(popup_height) / scale,
+    })
+}
+
+fn popup_sizes() -> &'static Mutex<HashMap<String, (f64, f64)>> {
+    static SIZES: OnceLock<Mutex<HashMap<String, (f64, f64)>>> = OnceLock::new();
+    SIZES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn remember_popup_size(label: &str, width: f64, height: f64) {
+    if let Ok(mut sizes) = popup_sizes().lock() {
+        sizes.insert(label.to_string(), (width, height));
+    }
+}
+
+/// Keep open popups attached to the compact pet while it is dragged or moved.
+/// The compact anchor (not the expanded surface) is used so opening the pet
+/// menu does not throw the popup to another part of the screen.
+pub fn reposition_popups(app: &AppHandle) {
+    let popups: Vec<(String, WebviewWindow)> = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(label, _)| label.starts_with("plugin-") && label.ends_with("-popup"))
+        .collect();
+    for (label, popup) in popups {
+        let Some((width, height)) = popup_sizes()
+            .lock()
+            .ok()
+            .and_then(|sizes| sizes.get(&label).copied())
+        else {
+            continue;
+        };
+        let Ok(place) = popup_placement(app, width, height) else {
+            continue;
+        };
+        let scale = popup.scale_factor().unwrap_or(1.0);
+        if let Ok(current) = popup.inner_size() {
+            let current_height = f64::from(current.height) / scale.max(0.01);
+            if (current_height - place.height).abs() > 1.0 {
+                let _ = popup.set_size(tauri::LogicalSize::new(width, place.height));
+            }
+        }
+        let _ = popup.set_position(PhysicalPosition::new(place.x, place.y));
+    }
+}
+
+fn sidecar_spec(
+    app: &AppHandle,
+    plugin: &plugin_registry::InstalledPlugin,
+) -> Result<Option<SidecarSpec>, String> {
+    let Some(sidecar) = &plugin.manifest.sidecar else {
+        return Ok(None);
+    };
+    let base = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?
+        .join("plugins")
+        .join(&plugin.manifest.id);
+    Ok(Some(SidecarSpec {
+        plugin_id: plugin.manifest.id.clone(),
+        command: plugin.root.join(&sidecar.command),
+        args: sidecar.args.clone(),
+        health_path: sidecar.health.path.clone(),
+        data_dir: base.join("data"),
+        log_file: base.join("logs").join("sidecar.log"),
+        endpoints: sidecar.endpoints.clone(),
+    }))
+}
+
+pub fn sidecar_persistent(app: &AppHandle, plugin_id: &str) -> bool {
+    plugin_registry::resolve(app, plugin_id)
+        .ok()
+        .map(|plugin| {
+            // Unverified local packages may not auto-start at pet launch; only
+            // the curated official package gets the persistent lifecycle.
+            plugin.current.source == "official"
+                && plugin
+                    .manifest
+                    .sidecar
+                    .as_ref()
+                    .map(|sidecar| sidecar.lifecycle == "pet")
+                    .unwrap_or(false)
+        })
+        .unwrap_or(false)
+}
+
+/// Start sidecars that must live for the whole pet session (`lifecycle: pet`).
+/// This keeps the todo collector running even when no plugin window is open.
+pub fn start_persistent_sidecars(app: &AppHandle) {
+    let Ok(plugins) = plugin_registry::list(app) else {
+        return;
+    };
+    for plugin in plugins {
+        let persistent = plugin.current.source == "official"
+            && plugin
+                .manifest
+                .sidecar
+                .as_ref()
+                .map(|sidecar| sidecar.lifecycle == "pet")
+                .unwrap_or(false);
+        if !persistent {
+            continue;
+        }
+        if let Ok(Some(spec)) = sidecar_spec(app, &plugin) {
+            if let Err(error) = plugin_sidecar::ensure(app, &spec) {
+                let _ = fs::write(
+                    report_path("sidecar-autostart-error.log"),
+                    format!("{}: {error}", plugin.manifest.id),
+                );
+            }
+        }
+    }
+}
+
+fn window_retries() -> &'static Mutex<HashMap<String, u8>> {
+    static RETRIES: OnceLock<Mutex<HashMap<String, u8>>> = OnceLock::new();
+    RETRIES.get_or_init(|| Mutex::new(HashMap::new()))
+}
+
+fn log_window(app: &AppHandle, message: &str) {
+    if let Ok(directory) = app.path().app_local_data_dir() {
+        let path = directory.join("plugin-window.log");
+        if let Ok(mut file) = fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(path)
+        {
+            let _ = writeln!(
+                file,
+                "{} {}",
+                chrono::Local::now().format("%Y-%m-%d %H:%M:%S"),
+                message
+            );
+        }
+    }
+}
+
+pub fn log_runtime_version(app: &AppHandle) {
+    let version = tauri::webview_version().unwrap_or_else(|_| "unknown".into());
+    log_window(app, &format!("webview runtime {version}"));
+}
+
+/// WebView2 returns RPC_E_DISCONNECTED when its runtime was updated while the
+/// app kept running: existing windows still work, but new controllers cannot
+/// attach to the old environment. Restarting the host is the only fix.
+pub(crate) fn is_webview_disconnected(error: &str) -> bool {
+    let lower = error.to_ascii_lowercase();
+    lower.contains("0x80010108") || lower.contains("rpc_e_disconnected")
+}
+
+#[cfg(windows)]
+fn webview_child_pids() -> Vec<u32> {
+    unsafe {
+        let Ok(snapshot) = CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) else {
+            return Vec::new();
+        };
+        let mut entry = PROCESSENTRY32W {
+            dwSize: std::mem::size_of::<PROCESSENTRY32W>() as u32,
+            ..Default::default()
+        };
+        let mut pids = Vec::new();
+        let mut current = Process32FirstW(snapshot, &mut entry).is_ok();
+        while current {
+            let exe = String::from_utf16_lossy(&entry.szExeFile);
+            if entry.th32ParentProcessID == std::process::id()
+                && exe.trim_end_matches('\0').eq_ignore_ascii_case("msedgewebview2.exe")
+            {
+                pids.push(entry.th32ProcessID);
+            }
+            current = Process32NextW(snapshot, &mut entry).is_ok();
+        }
+        let _ = CloseHandle(snapshot);
+        pids
+    }
+}
+
+#[cfg(not(windows))]
+fn webview_child_pids() -> Vec<u32> {
+    Vec::new()
+}
+
+#[cfg(windows)]
+fn terminate_processes(pids: &[u32]) {
+    for pid in pids {
+        unsafe {
+            if let Ok(handle) = OpenProcess(PROCESS_TERMINATE, false, *pid) {
+                let _ = TerminateProcess(handle, 1);
+                let _ = CloseHandle(handle);
+            }
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn terminate_processes(_pids: &[u32]) {}
+
+
+/// True when WebView2 actually created a renderer inside this window.
+/// A failed controller creation leaves an empty WRY host and a blank window.
+#[cfg(windows)]
+fn webview_ready(window: &WebviewWindow) -> bool {
+    use windows::core::BOOL;
+    use windows::Win32::Foundation::{HWND, LPARAM, RECT};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        EnumChildWindows, GetClassNameW, GetClientRect,
+    };
+
+    unsafe extern "system" fn find_renderer(hwnd: HWND, lparam: LPARAM) -> BOOL {
+        let found = &mut *(lparam.0 as *mut bool);
+        let mut class = [0u16; 128];
+        let length = GetClassNameW(hwnd, &mut class);
+        if length > 0 {
+            let name = String::from_utf16_lossy(&class[..length as usize]);
+            if name == "Chrome_RenderWidgetHostHWND" {
+                let mut rect = RECT::default();
+                if GetClientRect(hwnd, &mut rect).is_ok()
+                    && rect.right > 0
+                    && rect.bottom > 0
+                {
+                    *found = true;
+                    return BOOL(0);
+                }
+            }
+        }
+        BOOL(1)
+    }
+
+    let Ok(hwnd) = window.hwnd() else {
+        return false;
+    };
+    let mut found = false;
+    unsafe {
+        let _ = EnumChildWindows(
+            Some(hwnd),
+            Some(find_renderer),
+            LPARAM(&mut found as *mut bool as isize),
+        );
+    }
+    found
+}
+
+#[cfg(not(windows))]
+fn webview_ready(_window: &WebviewWindow) -> bool {
+    true
+}
+
+fn check_ready_on_main(app: &AppHandle, label: &str) -> bool {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app_handle = app.clone();
+    let label = label.to_string();
+    if app
+        .run_on_main_thread(move || {
+            let ready = app_handle
+                .get_webview_window(&label)
+                .map(|window| webview_ready(&window))
+                .unwrap_or(false);
+            let _ = tx.send(ready);
+        })
+        .is_err()
+    {
+        return false;
+    }
+    rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
+}
+
+fn destroy_on_main(app: &AppHandle, label: &str) {
+    let (tx, rx) = std::sync::mpsc::channel();
+    let app_handle = app.clone();
+    let label = label.to_string();
+    let _ = app.run_on_main_thread(move || {
+        if let Some(window) = app_handle.get_webview_window(&label) {
+            let _ = window.destroy();
+        }
+        if let Ok(mut sessions) = app_handle.state::<PluginState>().0.lock() {
+            sessions.remove(&label);
+        }
+        let _ = tx.send(());
+    });
+    let _ = rx.recv_timeout(Duration::from_secs(2));
+}
+
+/// Verify a freshly created plugin window got a real renderer. If WebView2
+/// failed to attach, destroy it and retry once; this happens when a webview
+/// is created re-entrantly from an IPC callback.
+fn schedule_ready_check(app: AppHandle, label: String, plugin_id: String, window_id: String) {
+    std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(1500));
+        if check_ready_on_main(&app, &label) {
+            if let Ok(mut retries) = window_retries().lock() {
+                retries.remove(&label);
+            }
+            return;
+        }
+        let attempt = {
+            let mut retries = window_retries()
+                .lock()
+                .unwrap_or_else(|poisoned| poisoned.into_inner());
+            let attempt = retries.entry(label.clone()).or_insert(0);
+            *attempt += 1;
+            *attempt
+        };
+        log_window(
+            &app,
+            &format!("window {label} has no renderer after 1.5s (attempt {attempt})"),
+        );
+        destroy_on_main(&app, &label);
+        if attempt >= 2 {
+            log_window(&app, &format!("window {label} gave up after retry"));
+            return;
+        }
+        if let Err(error) = open_plugin_window(&app, &plugin_id, &window_id) {
+            log_window(&app, &format!("window {label} retry failed: {error}"));
+        }
+    });
+}
+
+pub fn open_plugin_window(
+    app: &AppHandle,
+    plugin_id: &str,
+    window_id: &str,
+) -> Result<String, String> {
+    let plugin = plugin_registry::resolve(app, plugin_id)?;
+    let window = plugin
+        .manifest
+        .contributes
+        .windows
+        .iter()
+        .find(|window| window.id == window_id)
+        .ok_or_else(|| format!("window not found: {window_id}"))?;
+
+    if let Some(spec) = sidecar_spec(app, &plugin)? {
+        plugin_sidecar::ensure(app, &spec)?;
+    }
+
+    let is_popup = window.role.as_deref() == Some("popup");
+    let placement = if is_popup {
+        Some(popup_placement(app, window.width, window.height)?)
+    } else {
+        None
+    };
+    let label = format!("plugin-{}-{}", plugin_hash(plugin_id), window_id);
+    if is_popup {
+        remember_popup_size(&label, window.width, window.height);
+    }
+    if let Some(existing) = app.get_webview_window(&label) {
+        if let Some(place) = placement.as_ref() {
+            let _ = existing.set_size(tauri::LogicalSize::new(window.width, place.height));
+            let _ = existing.set_position(PhysicalPosition::new(place.x, place.y));
+        }
+        let _ = existing.show();
+        let _ = existing.unminimize();
+        let _ = existing.set_focus();
+        if is_popup {
+            let _ = existing.set_zoom(1.0);
+        }
+        // A failed earlier creation may have left an empty WebView2 host.
+        // The check replaces such a window without asking the user to close it.
+        schedule_ready_check(
+            app.clone(),
+            label.clone(),
+            plugin_id.to_string(),
+            window_id.to_string(),
+        );
+        return Ok(label);
+    }
+
+    let token = new_token();
+    {
+        let state = app.state::<PluginState>();
+        let mut sessions = state.0.lock().map_err(|_| "plugin state poisoned")?;
+        sessions.insert(
+            label.clone(),
+            Session {
+                token: token.clone(),
+                plugin_id: plugin_id.to_string(),
+            },
+        );
+    }
+
+    let ui = window.ui.as_deref().unwrap_or(&plugin.manifest.entry.ui);
+    let (url_text, prefix) = if window_id == "management" && !is_popup {
+        (
+            format!(
+                "http://plugin.localhost/{}/management/index.html",
+                plugin_id
+            ),
+            format!("/{}/management/", plugin_id),
+        )
+    } else {
+        (
+            format!(
+                "http://plugin.localhost/{}/{}/{}",
+                plugin_id, window_id, ui
+            ),
+            format!("/{}/", plugin_id),
+        )
+    };
+    let url: tauri::Url = url_text.parse().map_err(|_| "invalid plugin URL")?;
+    let init = format!(
+        "window.__PLUGIN_TOKEN__ = {:?}; window.__PLUGIN_ID__ = {:?}; \
+         window.__PLUGIN_WINDOW_ID__ = {:?};",
+        token, plugin_id, window_id
+    );
+
+    let inner_height = placement
+        .as_ref()
+        .map(|place| place.height)
+        .unwrap_or(window.height);
+    let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
+        .title(&window.title)
+        .inner_size(window.width, inner_height)
+        .initialization_script(&init)
+        .on_navigation(move |url| {
+            url.host_str() == Some("plugin.localhost") && url.path().starts_with(&prefix)
+        });
+    if is_popup {
+        builder = builder
+            .decorations(false)
+            .transparent(true)
+            .always_on_top(true)
+            .skip_taskbar(true)
+            .resizable(false)
+            .shadow(false)
+            .visible(false);
+    }
+    if !is_popup {
+        if let (Some(min_width), Some(min_height)) = (window.min_width, window.min_height) {
+            builder = builder.min_inner_size(min_width, min_height);
+        }
+    }
+
+    let known_children = webview_child_pids();
+    match builder.build() {
+        Ok(popup) => {
+            if let Some(place) = placement.as_ref() {
+                let _ = popup.set_position(PhysicalPosition::new(place.x, place.y));
+                let _ = popup.show();
+                let _ = popup.set_focus();
+                let _ = popup.set_zoom(1.0);
+            }
+            schedule_ready_check(
+                app.clone(),
+                label.clone(),
+                plugin_id.to_string(),
+                window_id.to_string(),
+            );
+            Ok(label)
+        }
+        Err(error) => {
+            let detail = error.to_string();
+            let disconnected = is_webview_disconnected(&detail);
+            if disconnected {
+                log_window(
+                    app,
+                    &format!(
+                        "window {label} build failed: webview_runtime_updated runtime={} detail={detail}",
+                        tauri::webview_version().unwrap_or_else(|_| "unknown".into())
+                    ),
+                );
+            } else {
+                log_window(app, &format!("window {label} build failed: {detail}"));
+            }
+            // A failed controller creation can leave a WebView2 browser process
+            // that never attaches to a window. Terminate only the ones spawned
+            // during this attempt; the host's own browser process predates it.
+            let spawned: Vec<u32> = webview_child_pids()
+                .into_iter()
+                .filter(|pid| !known_children.contains(pid))
+                .collect();
+            if !spawned.is_empty() {
+                log_window(
+                    app,
+                    &format!("window {label} cleanup terminated {:?}", spawned),
+                );
+                terminate_processes(&spawned);
+            }
+            if let Some(window) = app.get_webview_window(&label) {
+                let _ = window.destroy();
+            }
+            if let Ok(mut sessions) = app.state::<PluginState>().0.lock() {
+                sessions.remove(&label);
+            }
+            if disconnected {
+                Err("webview_runtime_updated".into())
+            } else {
+                Err(detail)
+            }
+        }
+    }
+}
+
+#[tauri::command]
+pub async fn plugin_open_window(
+    app: AppHandle,
+    plugin_id: String,
+    window_id: String,
+) -> Result<String, String> {
+    // Do not create a WebView2 window inside the IPC callback: that can leave
+    // the new controller with a top-level about:blank surface (white window).
+    // A blocking worker goes through Tauri's main-thread dispatch instead.
+    tauri::async_runtime::spawn_blocking(move || {
+        open_plugin_window(&app, &plugin_id, &window_id)
+    })
+    .await
+    .map_err(|error| error.to_string())?
+}
+
+#[tauri::command]
+pub fn plugin_install_local(app: AppHandle, zip_path: String) -> Result<PluginView, String> {
+    let path = Path::new(&zip_path);
+    let manifest = plugin_registry::manifest_from_zip(path)?;
+    prepare_replacement(&app, &manifest.id);
+    let plugin = plugin_registry::install_local(&app, path, "local")?;
+    start_persistent_sidecars(&app);
+    Ok(plugin_registry::view(&plugin))
+}
+
+#[tauri::command]
+pub fn plugin_list(app: AppHandle) -> Result<Vec<PluginView>, String> {
+    plugin_registry::list(&app).map(|plugins| plugins.iter().map(plugin_registry::view).collect())
+}
+
+#[tauri::command]
+pub fn plugin_uninstall(app: AppHandle, plugin_id: String) -> Result<(), String> {
+    prepare_replacement(&app, &plugin_id);
+    plugin_registry::uninstall(&app, &plugin_id)
+}
+
+#[tauri::command]
+pub fn plugin_rollback(app: AppHandle, plugin_id: String) -> Result<PluginView, String> {
+    prepare_replacement(&app, &plugin_id);
+    let plugin = plugin_registry::rollback(&app, &plugin_id)?;
+    start_persistent_sidecars(&app);
+    Ok(plugin_registry::view(&plugin))
+}
+
+#[tauri::command]
+pub fn plugin_rpc(
+    window: WebviewWindow,
+    token: String,
+    method: String,
+    params: Option<Value>,
+) -> Result<Value, String> {
+    let label = window.label().to_string();
+    if !label.starts_with("plugin-") {
+        return Err(format!("plugin_rpc called from non-plugin window: {label}"));
+    }
+    let state = window.state::<PluginState>();
+    let sessions = state.0.lock().map_err(|_| "plugin state poisoned")?;
+    let session = sessions
+        .get(&label)
+        .ok_or_else(|| "plugin session missing".to_string())?;
+    if session.token != token {
+        return Err("invalid session token".into());
+    }
+    let plugin_id = session.plugin_id.clone();
+    drop(sessions);
+
+    match method.as_str() {
+        "ping" => Ok(json!({
+            "ok": true,
+            "plugin_id": plugin_id,
+            "method": method,
+            "params": params,
+        })),
+        "plugin.info" => {
+            let plugin = plugin_registry::resolve(&window.app_handle(), &plugin_id)?;
+            serde_json::to_value(plugin_registry::view(&plugin))
+                .map_err(|error| error.to_string())
+        }
+        "window.close" => {
+            window.close().map_err(|error| error.to_string())?;
+            Ok(json!({ "ok": true }))
+        }
+        "window.open" => {
+            let params = params.ok_or_else(|| "window.open requires params".to_string())?;
+            let window_id = params
+                .get("windowId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "window.open requires windowId".to_string())?;
+            let plugin = plugin_registry::resolve(&window.app_handle(), &plugin_id)?;
+            if !plugin
+                .manifest
+                .contributes
+                .windows
+                .iter()
+                .any(|window| window.id == window_id)
+            {
+                return Err(format!("window not contributed: {window_id}"));
+            }
+            // Creating a WebView from inside a synchronous plugin_rpc call leaves the
+            // new window blank on WebView2. Queue it after the IPC turn returns.
+            let app = window.app_handle().clone();
+            let queued_plugin = plugin_id.clone();
+            let queued_window = window_id.to_string();
+            std::thread::spawn(move || {
+                std::thread::sleep(std::time::Duration::from_millis(120));
+                let main_app = app.clone();
+                let _ = app.run_on_main_thread(move || {
+                    if let Err(error) =
+                        open_plugin_window(&main_app, &queued_plugin, &queued_window)
+                    {
+                        let _ = fs::write(report_path("p4b-open-error.log"), error);
+                    }
+                });
+            });
+            Ok(json!({ "ok": true, "queued": true, "windowId": window_id }))
+        }
+        "sidecar.status" => plugin_sidecar::status(&window.app_handle(), &plugin_id),
+        "sidecar.health" => plugin_sidecar::health(&window.app_handle(), &plugin_id),
+        "sidecar.call" => {
+            let params = params.ok_or_else(|| "sidecar.call requires params".to_string())?;
+            let endpoint_id = params
+                .get("endpointId")
+                .and_then(Value::as_str)
+                .ok_or_else(|| "sidecar.call requires endpointId".to_string())?;
+            let args = params.get("params").cloned().unwrap_or_else(|| json!({}));
+            plugin_sidecar::call(&window.app_handle(), &plugin_id, endpoint_id, args)
+        }
+        _ => Err(format!("unsupported plugin method: {method}")),
+    }
+}
+
+pub fn forget(app: &AppHandle, label: &str) -> Option<String> {
+    if let Ok(mut sessions) = app.state::<PluginState>().0.lock() {
+        return sessions.remove(label).map(|session| session.plugin_id);
+    }
+    None
+}
+
+pub fn has_windows_for_plugin(app: &AppHandle, plugin_id: &str) -> bool {
+    if let Ok(sessions) = app.state::<PluginState>().0.lock() {
+        return sessions
+            .values()
+            .any(|session| session.plugin_id == plugin_id);
+    }
+    false
+}
+
+/// Stop the plugin's sidecar and close its windows before replacing/removing
+/// the installed files. Sessions are dropped even if a window close fails so a
+/// stale label cannot keep the sidecar alive.
+pub fn prepare_replacement(app: &AppHandle, plugin_id: &str) {
+    plugin_sidecar::stop(app, plugin_id);
+    let prefix = format!("plugin-{}-", plugin_hash(plugin_id));
+    let windows: Vec<WebviewWindow> = app
+        .webview_windows()
+        .into_iter()
+        .filter(|(label, _)| label.starts_with(&prefix))
+        .map(|(_, window)| window)
+        .collect();
+    for window in windows {
+        let _ = window.close();
+    }
+    if let Ok(mut sessions) = app.state::<PluginState>().0.lock() {
+        sessions.retain(|label, _| !label.starts_with(&prefix));
+    }
+}
+
+pub fn protocol(app: &AppHandle, request: http::Request<Vec<u8>>) -> http::Response<Vec<u8>> {
+    let path = request.uri().path().to_string();
+    if request.method() == http::Method::POST {
+        let target = match path.as_str() {
+            "/__p1_report" => Some("p1-hello-report.json"),
+            "/__p2_report" => Some("p2-hello-report.json"),
+            "/__p3_report" => Some("p3-hello-report.json"),
+            "/__p4_report" => Some("p4-todo-report.json"),
+            "/__p4real_report" => Some("p4-real-report.json"),
+            "/__p4real2_report" => Some("p4-real-2-report.json"),
+            "/__p4b_report" => Some("p4b-management-report.json"),
+            _ => None,
+        };
+        if let Some(name) = target {
+            let _ = fs::write(report_path(name), request.body());
+            return http::Response::builder()
+                .status(200)
+                .header("content-type", "text/plain")
+                .body(b"ok".to_vec())
+                .unwrap();
+        }
+    }
+
+    let segments: Vec<&str> = path.trim_start_matches('/').split('/').collect();
+    if segments.len() >= 2 && segments[1] == "management" {
+        let plugin_id = segments[0];
+        let rest = if segments.len() > 2 {
+            segments[2..].join("/")
+        } else {
+            "index.html".to_string()
+        };
+        // New plugin packages ship their own management UI. Older packages
+        // keep the legacy web page through the sidecar proxy.
+        if request.method() == http::Method::GET {
+            if let Ok(plugin) = plugin_registry::resolve(app, plugin_id) {
+                let ui = plugin
+                    .manifest
+                    .contributes
+                    .windows
+                    .iter()
+                    .find(|window| window.id == "management")
+                    .and_then(|window| window.ui.as_deref())
+                    .unwrap_or("ui/management/index.html");
+                let file = if rest.is_empty() || rest == "index.html" {
+                    ui.to_string()
+                } else {
+                    let base = ui.rsplit_once('/').map(|(dir, _)| dir).unwrap_or("");
+                    if base.is_empty() {
+                        rest.clone()
+                    } else {
+                        format!("{base}/{rest}")
+                    }
+                };
+                if let Ok(bytes) = plugin_registry::read_ui_file(&plugin, &file) {
+                    return http::Response::builder()
+                        .status(200)
+                        .header("content-type", plugin_registry::content_type(&file))
+                        .body(bytes)
+                        .unwrap();
+                }
+            }
+        }
+        return management_proxy(app, plugin_id, &rest, &request);
+    }
+
+    // The legacy page uses root-absolute asset/API URLs. Resolve them through
+    // the management window's Referer so scripts, icons and media still load.
+    if path.starts_with("/api/")
+        || path.starts_with("/js/")
+        || path == "/icon.svg"
+        || path == "/manifest.webmanifest"
+    {
+        if let Some(plugin_id) = management_plugin_from_referer(app, &request) {
+            return management_proxy(app, &plugin_id, path.trim_start_matches('/'), &request);
+        }
+    }
+
+    if request.method() == http::Method::GET && segments.len() >= 3 {
+        let plugin_id = segments[0];
+        // Management pages live in ui/management and reference ../assets;
+        // map /{id}/assets/... to ui/assets/... instead of dropping "assets".
+        let rest = if segments[1] == "assets" {
+            format!("ui/{}", segments[1..].join("/"))
+        } else {
+            segments[2..].join("/")
+        };
+        if let Ok(plugin) = plugin_registry::resolve(app, plugin_id) {
+            if let Ok(bytes) = plugin_registry::read_ui_file(&plugin, &rest) {
+                return http::Response::builder()
+                    .status(200)
+                    .header("content-type", plugin_registry::content_type(&rest))
+                    .body(bytes)
+                    .unwrap();
+            }
+        }
+    }
+
+    http::Response::builder()
+        .status(404)
+        .body(Vec::new())
+        .unwrap()
+}
+
+fn management_plugin_from_referer(app: &AppHandle, request: &http::Request<Vec<u8>>) -> Option<String> {
+    let referer = request.headers().get("referer")?.to_str().ok()?;
+    let url = tauri::Url::parse(referer).ok()?;
+    if url.host_str() != Some("plugin.localhost") {
+        return None;
+    }
+    let segments: Vec<&str> = url.path().trim_start_matches('/').split('/').collect();
+    if segments.len() < 2 || segments[1] != "management" {
+        return None;
+    }
+    let plugin_id = segments[0].to_string();
+    let plugin = plugin_registry::resolve(app, &plugin_id).ok()?;
+    if plugin
+        .manifest
+        .contributes
+        .windows
+        .iter()
+        .any(|window| window.id == "management")
+    {
+        Some(plugin_id)
+    } else {
+        None
+    }
+}
+
+fn management_api_allowed(method: &http::Method, path: &str) -> bool {
+    let clean = path.split('?').next().unwrap_or(path);
+    let parts: Vec<&str> = clean.trim_start_matches('/').split('/').collect();
+    if parts.len() == 5
+        && parts[0] == "api"
+        && parts[1] == "tasks"
+        && parts[3] == "media"
+        && parts[2].chars().all(|ch| ch.is_ascii_digit())
+        && parts[4].chars().all(|ch| ch.is_ascii_hexdigit())
+    {
+        return method.as_str() == "GET";
+    }
+    if method.as_str() == "GET" {
+        return matches!(
+            clean,
+            "/api/tasks"
+                | "/api/overview"
+                | "/api/meta"
+                | "/api/settings"
+                | "/api/health"
+                | "/api/dingtalk/status"
+                | "/api/wechat/status"
+                | "/api/napcat/status"
+                | "/api/chaoxing/status"
+                | "/api/chaoxing/cookie/status"
+                | "/api/notices"
+                | "/api/announcements"
+                | "/api/groups/suggest"
+                | "/api/qq/groups/status"
+        );
+    }
+    if method.as_str() == "POST" {
+        return clean == "/api/settings";
+    }
+    false
+}
+
+fn management_proxy(
+    app: &AppHandle,
+    plugin_id: &str,
+    rest: &str,
+    request: &http::Request<Vec<u8>>,
+) -> http::Response<Vec<u8>> {
+    let rest = rest.trim_start_matches('/');
+    let (sidecar_path, is_api) = if rest.is_empty() || rest == "index.html" {
+        ("/index.html".to_string(), false)
+    } else if rest.starts_with("js/") || rest == "icon.svg" || rest == "manifest.webmanifest" {
+        (format!("/{rest}"), false)
+    } else if rest.starts_with("api/") {
+        (format!("/{rest}"), true)
+    } else {
+        return http::Response::builder()
+            .status(404)
+            .body(Vec::new())
+            .unwrap();
+    };
+    if request.method() != http::Method::GET && request.method() != http::Method::POST {
+        return http::Response::builder()
+            .status(405)
+            .body(Vec::new())
+            .unwrap();
+    }
+    if is_api && !management_api_allowed(request.method(), &sidecar_path) {
+        return http::Response::builder()
+            .status(404)
+            .body(Vec::new())
+            .unwrap();
+    }
+    let query = request.uri().query().unwrap_or("");
+    let target = if query.is_empty() {
+        sidecar_path
+    } else {
+        format!("{sidecar_path}?{query}")
+    };
+    let body = if request.method() == http::Method::POST {
+        Some(request.body().clone())
+    } else {
+        None
+    };
+    match plugin_sidecar::proxy(app, plugin_id, request.method().as_str(), &target, body) {
+        Ok(proxy) => http::Response::builder()
+            .status(http::StatusCode::from_u16(proxy.status).unwrap_or(http::StatusCode::BAD_GATEWAY))
+            .header("content-type", proxy.content_type)
+            .header("cache-control", "no-store")
+            .body(proxy.body)
+            .unwrap(),
+        Err(error) => http::Response::builder()
+            .status(http::StatusCode::BAD_GATEWAY)
+            .header("content-type", "text/plain; charset=utf-8")
+            .body(error.into_bytes())
+            .unwrap(),
+    }
+}
+
+pub fn open_hello_if_requested(app: &AppHandle) {
+    if std::env::var("PET_PLUGIN_HELLO").ok().as_deref() == Some("1") {
+        if let Err(error) = open_plugin_window(app, "com.desktopcompanion.hello", "hello") {
+            let _ = fs::write(report_path("p3-open-error.log"), error);
+        }
+    }
+}
+
+pub fn open_todo_if_requested(app: &AppHandle) {
+    if std::env::var("PET_PLUGIN_TODO").ok().as_deref() == Some("1") {
+        if let Err(error) = open_plugin_window(app, "com.desktopcompanion.todo", "popup") {
+            let _ = fs::write(report_path("p4-open-error.log"), error);
+        }
+    }
+}
+
+pub fn open_todo_management_if_requested(app: &AppHandle) {
+    if std::env::var("PET_PLUGIN_TODO_MANAGEMENT").ok().as_deref() == Some("1") {
+        if let Err(error) = open_plugin_window(app, "com.desktopcompanion.todo", "management") {
+            let _ = fs::write(report_path("p4b-open-error.log"), error);
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_webview_disconnected;
+
+    #[test]
+    fn detects_disconnected_webview_errors() {
+        assert!(is_webview_disconnected(
+            "runtime error: failed to create webview: WebView2 error: WindowsError(Error { code: HRESULT(0x80010108), message: \"disconnected\" })"
+        ));
+        assert!(is_webview_disconnected("RPC_E_DISCONNECTED"));
+        assert!(!is_webview_disconnected("failed to create webview: runtime missing"));
+    }
+}

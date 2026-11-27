@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-open-coach-window"
+description = "Enables the open_coach_window command without any pre-configured scope."
+commands.allow = ["open_coach_window"]
+
+[[permission]]
+identifier = "deny-open-coach-window"
+description = "Denies the open_coach_window command without any pre-configured scope."
+commands.deny = ["open_coach_window"]

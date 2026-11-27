@@ -1,0 +1,21 @@
+{
+  "attempts": [
+    {
+      "attempt": 1,
+      "exit_code": 2,
+      "pid": 63664
+    },
+    {
+      "attempt": 2,
+      "exit_code": 2,
+      "pid": 42460
+    },
+    {
+      "attempt": 3,
+      "exit_code": 2,
+      "pid": 43972
+    }
+  ],
+  "host_pid": 21764,
+  "mode": "restart"
+}

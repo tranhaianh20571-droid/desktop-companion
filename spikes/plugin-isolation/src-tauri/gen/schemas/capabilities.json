@@ -1,0 +1,1 @@
+{"control":{"identifier":"control","description":"Control window: app commands allowed","local":true,"windows":["control"],"permissions":["core:default","allow-quit-app","allow-get-app-config"]},"plugin":{"identifier":"plugin","description":"Plugin isolation spike window: only plugin_rpc is allowed","local":true,"windows":["plugin-*"],"permissions":["allow-plugin-rpc"]}}

@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-plugin-store-install"
+description = "Enables the plugin_store_install command without any pre-configured scope."
+commands.allow = ["plugin_store_install"]
+
+[[permission]]
+identifier = "deny-plugin-store-install"
+description = "Denies the plugin_store_install command without any pre-configured scope."
+commands.deny = ["plugin_store_install"]

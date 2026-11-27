@@ -1,0 +1,22 @@
+{
+  "schemaVersion": 1,
+  "id": "com.desktopcompanion.hello",
+  "name": "Hello",
+  "version": "0.1.0",
+  "engines": { "pet": ">=0.1.0, <0.2.0", "api": 1 },
+  "entry": { "ui": "ui/index.html" },
+  "contributes": {
+    "menu": { "label": "Hello", "order": 100 },
+    "windows": [
+      { "id": "hello", "title": "Hello Plugin · 桌面伙伴", "width": 760, "height": 620, "minWidth": 520, "minHeight": 420 }
+    ]
+  },
+  "permissions": { "sidecar": true },
+  "sidecar": {
+    "command": "bin/hello_sidecar.py",
+    "args": ["--port", "${port}", "--log-file", "${logFile}"],
+    "health": { "path": "/health" },
+    "restart": { "maxAttempts": 3, "backoffMs": 1000 },
+    "singleton": true
+  }
+}

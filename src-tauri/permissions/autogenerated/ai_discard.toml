@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-ai-discard"
+description = "Enables the ai_discard command without any pre-configured scope."
+commands.allow = ["ai_discard"]
+
+[[permission]]
+identifier = "deny-ai-discard"
+description = "Denies the ai_discard command without any pre-configured scope."
+commands.deny = ["ai_discard"]

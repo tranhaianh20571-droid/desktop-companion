@@ -1,0 +1,11 @@
+# Automatically generated - DO NOT EDIT!
+
+[[permission]]
+identifier = "allow-noticehub-request"
+description = "Enables the noticehub_request command without any pre-configured scope."
+commands.allow = ["noticehub_request"]
+
+[[permission]]
+identifier = "deny-noticehub-request"
+description = "Denies the noticehub_request command without any pre-configured scope."
+commands.deny = ["noticehub_request"]

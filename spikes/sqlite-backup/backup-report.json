@@ -1,0 +1,22 @@
+{
+  "source": {
+    "tasks": 1908,
+    "max_task_id": 1908,
+    "media": 1303,
+    "max_media_id": 1303
+  },
+  "backup": {
+    "tasks": 1518,
+    "max_task_id": 1518,
+    "media": 923,
+    "max_media_id": 923,
+    "integrity_main": "ok",
+    "integrity_media": "ok",
+    "blobs": 50,
+    "blob_matches": 50,
+    "files": 50,
+    "file_matches": 50
+  },
+  "duration_ms": 977,
+  "pass": true
+}

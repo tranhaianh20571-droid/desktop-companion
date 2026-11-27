@@ -1,0 +1,1048 @@
+use base64::{engine::general_purpose::STANDARD, Engine};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::fs;
+use std::io::Read;
+#[cfg(test)]
+use std::io::Write;
+use std::path::{Component, Path, PathBuf};
+use std::time::{SystemTime, UNIX_EPOCH};
+use tauri::{AppHandle, Manager};
+use zip::ZipArchive;
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginManifest {
+    pub schema_version: u32,
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub engines: Engines,
+    pub entry: Entry,
+    pub contributes: Contributes,
+    #[serde(default)]
+    pub permissions: Value,
+    #[serde(default)]
+    pub sidecar: Option<SidecarManifest>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Engines {
+    pub pet: String,
+    pub api: u32,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Entry {
+    pub ui: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Contributes {
+    pub windows: Vec<WindowContribution>,
+    #[serde(default)]
+    pub menu: Value,
+    /// Rows this plugin adds to the pet's Settings popup.
+    #[serde(default)]
+    pub settings: Vec<SettingsContribution>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SettingsContribution {
+    /// Row text. Falls back to the plugin name in `view`.
+    #[serde(default)]
+    pub label: String,
+    /// Optional package-relative icon path.
+    #[serde(default)]
+    pub icon: Option<String>,
+    /// Contributed window id opened when the row is clicked.
+    pub window: String,
+    /// Lower comes first. Defaults to 100.
+    #[serde(default)]
+    pub order: i64,
+}
+
+/// One row a plugin contributes to the pet menu or the Settings popup.
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct EntryView {
+    pub id: String,
+    pub label: String,
+    /// `data:` URL of the plugin's own icon, or None for the host default.
+    #[serde(default)]
+    pub icon: Option<String>,
+    pub window: String,
+    pub order: i64,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct WindowContribution {
+    pub id: String,
+    pub title: String,
+    pub width: f64,
+    pub height: f64,
+    #[serde(default)]
+    pub min_width: Option<f64>,
+    #[serde(default)]
+    pub min_height: Option<f64>,
+    /// `popup` windows are borderless, transparent and anchored to the pet.
+    #[serde(default)]
+    pub role: Option<String>,
+    /// Optional package-relative UI path for this window (defaults to entry.ui).
+    #[serde(default)]
+    pub ui: Option<String>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarManifest {
+    pub command: String,
+    #[serde(default)]
+    pub args: Vec<String>,
+    #[serde(default)]
+    pub health: HealthManifest,
+    #[serde(default)]
+    pub restart: Value,
+    #[serde(default)]
+    pub singleton: bool,
+    /// `window` (default) stops the sidecar with the last plugin window.
+    /// `pet` keeps it alive until the desktop pet exits, so background
+    /// collectors can keep running without an open board.
+    #[serde(default)]
+    pub lifecycle: String,
+    #[serde(default)]
+    pub endpoints: Vec<SidecarEndpoint>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct SidecarEndpoint {
+    pub id: String,
+    pub method: String,
+    pub path: String,
+    #[serde(default = "default_timeout_ms")]
+    pub timeout_ms: u64,
+    #[serde(default = "default_max_bytes")]
+    pub max_bytes: usize,
+}
+
+fn default_timeout_ms() -> u64 {
+    10000
+}
+
+fn default_max_bytes() -> usize {
+    1024 * 1024
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub struct HealthManifest {
+    #[serde(default = "default_health_path")]
+    pub path: String,
+}
+
+impl Default for HealthManifest {
+    fn default() -> Self {
+        Self {
+            path: default_health_path(),
+        }
+    }
+}
+
+fn default_health_path() -> String {
+    "/health".to_string()
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct Current {
+    pub version: String,
+    pub source: String,
+    pub installed_at: u64,
+    pub sha256: String,
+}
+
+#[derive(Clone)]
+pub struct InstalledPlugin {
+    pub manifest: PluginManifest,
+    pub current: Current,
+    pub root: PathBuf,
+}
+
+#[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct PluginView {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub source: String,
+    pub installed_at: u64,
+    pub entry_ui: String,
+    pub window_ids: Vec<String>,
+    pub has_sidecar: bool,
+    #[serde(default)]
+    pub menu_label: String,
+    #[serde(default)]
+    pub menu_order: i64,
+    /// `data:` URL of `contributes.menu.icon`; absent when the plugin ships none.
+    #[serde(default)]
+    pub menu_icon: Option<String>,
+    #[serde(default)]
+    pub default_window: Option<String>,
+    #[serde(default)]
+    pub previous_version: Option<String>,
+    pub settings_entries: Vec<EntryView>,
+}
+
+fn now_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|value| value.as_secs())
+        .unwrap_or_default()
+}
+
+fn sha256_file(path: &Path) -> Result<String, String> {
+    let mut file = fs::File::open(path).map_err(|error| error.to_string())?;
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 65536];
+    loop {
+        let read = file.read(&mut buffer).map_err(|error| error.to_string())?;
+        if read == 0 {
+            break;
+        }
+        digest.update(&buffer[..read]);
+    }
+    Ok(digest
+        .finalize()
+        .iter()
+        .map(|byte| format!("{:02x}", byte))
+        .collect())
+}
+
+fn valid_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .next()
+            .is_some_and(|ch| ch.is_ascii_alphanumeric())
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '.')
+}
+
+fn valid_window_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 32
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-')
+}
+
+fn valid_endpoint_id(id: &str) -> bool {
+    !id.is_empty()
+        && id.len() <= 64
+        && id
+            .chars()
+            .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit() || ch == '-' || ch == '.')
+}
+
+fn safe_relative(value: &str) -> bool {
+    if value.is_empty() || value.contains('\0') || value.contains('\\') {
+        return false;
+    }
+    let path = Path::new(value);
+    if path.is_absolute() {
+        return false;
+    }
+    path.components().all(|component| matches!(component, Component::Normal(_)))
+}
+
+fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
+    if manifest.schema_version != 1 {
+        return Err("unsupported manifest schemaVersion".into());
+    }
+    if !valid_id(&manifest.id) {
+        return Err("invalid plugin id".into());
+    }
+    let version = semver::Version::parse(&manifest.version)
+        .map_err(|_| "plugin version is not semver".to_string())?;
+    if version.to_string() != manifest.version {
+        return Err("plugin version must be normalized semver".into());
+    }
+    let host = semver::Version::parse(env!("CARGO_PKG_VERSION"))
+        .map_err(|_| "host version invalid".to_string())?;
+    let requirement = semver::VersionReq::parse(&manifest.engines.pet)
+        .map_err(|_| "engines.pet is not a semver range".to_string())?;
+    if !requirement.matches(&host) {
+        return Err(format!("host {} does not satisfy engines.pet {}", host, manifest.engines.pet));
+    }
+    if manifest.engines.api != 1 {
+        return Err("unsupported plugin API version".into());
+    }
+    if !safe_relative(&manifest.entry.ui) {
+        return Err("entry.ui must be a safe relative path".into());
+    }
+    if manifest.contributes.windows.is_empty() {
+        return Err("plugin must contribute at least one window".into());
+    }
+    for window in &manifest.contributes.windows {
+        if !valid_window_id(&window.id) {
+            return Err(format!("invalid window id: {}", window.id));
+        }
+        if let Some(role) = &window.role {
+            if !role.is_empty() && role != "popup" {
+                return Err(format!("unsupported window role: {role}"));
+            }
+        }
+        if let Some(ui) = &window.ui {
+            if !safe_relative(ui) {
+                return Err("window.ui must be a safe relative path".into());
+            }
+        }
+    }
+    if let Some(icon) = manifest
+        .contributes
+        .menu
+        .get("icon")
+        .and_then(Value::as_str)
+    {
+        if !safe_relative(icon) {
+            return Err("contributes.menu.icon must be a safe relative path".into());
+        }
+    }
+    for entry in &manifest.contributes.settings {
+        if !manifest
+            .contributes
+            .windows
+            .iter()
+            .any(|window| window.id == entry.window)
+        {
+            return Err(format!(
+                "contributes.settings window not contributed: {}",
+                entry.window
+            ));
+        }
+        if let Some(icon) = &entry.icon {
+            if !safe_relative(icon) {
+                return Err("contributes.settings.icon must be a safe relative path".into());
+            }
+        }
+    }
+    if let Some(sidecar) = &manifest.sidecar {
+        if !safe_relative(&sidecar.command) {
+            return Err("sidecar.command must be a safe relative path".into());
+        }
+        if !sidecar.health.path.starts_with('/') {
+            return Err("sidecar.health.path must start with /".into());
+        }
+        if !sidecar.lifecycle.is_empty()
+            && sidecar.lifecycle != "window"
+            && sidecar.lifecycle != "pet"
+        {
+            return Err("sidecar.lifecycle must be window or pet".into());
+        }
+        let mut ids = std::collections::HashSet::new();
+        for endpoint in &sidecar.endpoints {
+            if !valid_endpoint_id(&endpoint.id) {
+                return Err(format!("invalid endpoint id: {}", endpoint.id));
+            }
+            if !ids.insert(endpoint.id.clone()) {
+                return Err(format!("duplicate endpoint id: {}", endpoint.id));
+            }
+            if endpoint.method != "GET" && endpoint.method != "POST" {
+                return Err(format!("unsupported endpoint method: {}", endpoint.method));
+            }
+            if !endpoint.path.starts_with('/') || endpoint.path.contains("..") {
+                return Err(format!("unsafe endpoint path: {}", endpoint.path));
+            }
+            if endpoint.max_bytes == 0 || endpoint.max_bytes > 16 * 1024 * 1024 {
+                return Err("endpoint maxBytes out of range".into());
+            }
+        }
+    }
+    Ok(())
+}
+
+fn plugins_root_at(root: &Path) -> PathBuf {
+    root.join("plugins")
+}
+
+fn read_manifest(path: &Path) -> Result<PluginManifest, String> {
+    let text = fs::read_to_string(path).map_err(|error| error.to_string())?;
+    let manifest: PluginManifest =
+        serde_json::from_str(&text).map_err(|error| format!("plugin.json: {error}"))?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+fn read_current(plugin_dir: &Path) -> Result<Current, String> {
+    let text = fs::read_to_string(plugin_dir.join("current.json"))
+        .map_err(|_| "plugin current.json missing".to_string())?;
+    serde_json::from_str(&text).map_err(|error| format!("current.json: {error}"))
+}
+
+fn read_previous(plugin_dir: &Path) -> Option<Current> {
+    let text = fs::read_to_string(plugin_dir.join("previous.json")).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+fn write_previous(plugin_dir: &Path, previous: Option<&Current>) -> Result<(), String> {
+    let path = plugin_dir.join("previous.json");
+    if let Some(previous) = previous {
+        fs::write(
+            &path,
+            serde_json::to_vec_pretty(previous).map_err(|error| error.to_string())?,
+        )
+        .map_err(|error| error.to_string())
+    } else {
+        if path.exists() {
+            fs::remove_file(path).map_err(|error| error.to_string())?;
+        }
+        Ok(())
+    }
+}
+
+pub fn manifest_from_zip(zip_path: &Path) -> Result<PluginManifest, String> {
+    let file = fs::File::open(zip_path).map_err(|error| error.to_string())?;
+    let mut archive = ZipArchive::new(file).map_err(|error| error.to_string())?;
+    let mut manifest_file = archive
+        .by_name("plugin.json")
+        .map_err(|_| "plugin.json must be at the package root".to_string())?;
+    let mut manifest_text = String::new();
+    manifest_file
+        .read_to_string(&mut manifest_text)
+        .map_err(|error| error.to_string())?;
+    drop(manifest_file);
+    let manifest: PluginManifest =
+        serde_json::from_str(&manifest_text).map_err(|error| format!("plugin.json: {error}"))?;
+    validate_manifest(&manifest)?;
+    Ok(manifest)
+}
+
+pub fn install_local_at(
+    root: &Path,
+    zip_path: &Path,
+    source: &str,
+) -> Result<InstalledPlugin, String> {
+    let sha256 = sha256_file(zip_path)?;
+    let file = fs::File::open(zip_path).map_err(|error| error.to_string())?;
+    let mut archive = ZipArchive::new(file).map_err(|error| error.to_string())?;
+
+    let mut total = 0u64;
+    for index in 0..archive.len() {
+        let entry = archive.by_index(index).map_err(|error| error.to_string())?;
+        if entry.enclosed_name().is_none() {
+            return Err(format!("unsafe zip entry: {}", entry.name()));
+        }
+        total = total.saturating_add(entry.size());
+    }
+    if archive.len() > 2000 || total > 200 * 1024 * 1024 {
+        return Err("plugin package exceeds size limits".into());
+    }
+
+    let mut manifest_file = archive
+        .by_name("plugin.json")
+        .map_err(|_| "plugin.json must be at the package root".to_string())?;
+    let mut manifest_text = String::new();
+    manifest_file
+        .read_to_string(&mut manifest_text)
+        .map_err(|error| error.to_string())?;
+    drop(manifest_file);
+    let manifest: PluginManifest =
+        serde_json::from_str(&manifest_text).map_err(|error| format!("plugin.json: {error}"))?;
+    validate_manifest(&manifest)?;
+
+    let plugins = plugins_root_at(root);
+    let plugin_dir = plugins.join(&manifest.id);
+    fs::create_dir_all(&plugin_dir).map_err(|error| error.to_string())?;
+    let staging = plugin_dir.join(format!(".staging-{}-{}", std::process::id(), now_seconds()));
+    if staging.exists() {
+        fs::remove_dir_all(&staging).map_err(|error| error.to_string())?;
+    }
+    fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
+
+    for index in 0..archive.len() {
+        let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
+        let Some(relative) = entry.enclosed_name() else {
+            let _ = fs::remove_dir_all(&staging);
+            return Err(format!("unsafe zip entry: {}", entry.name()));
+        };
+        let destination = staging.join(&relative);
+        if entry.is_dir() {
+            fs::create_dir_all(&destination).map_err(|error| error.to_string())?;
+            continue;
+        }
+        if let Some(parent) = destination.parent() {
+            fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+        }
+        let mut output = fs::File::create(&destination).map_err(|error| error.to_string())?;
+        std::io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
+    }
+
+    let entry_ui = staging.join(&manifest.entry.ui);
+    if !entry_ui.is_file() {
+        let _ = fs::remove_dir_all(&staging);
+        return Err("entry.ui file missing from package".into());
+    }
+    if let Some(sidecar) = &manifest.sidecar {
+        if !staging.join(&sidecar.command).is_file() {
+            let _ = fs::remove_dir_all(&staging);
+            return Err("sidecar.command file missing from package".into());
+        }
+    }
+
+    let old_current = read_current(&plugin_dir).ok();
+    let old_previous = read_previous(&plugin_dir);
+    let versions = plugin_dir.join("versions");
+    fs::create_dir_all(&versions).map_err(|error| error.to_string())?;
+    let version_dir = versions.join(&manifest.version);
+    if version_dir.exists() {
+        fs::remove_dir_all(&version_dir).map_err(|error| error.to_string())?;
+    }
+    fs::rename(&staging, &version_dir).map_err(|error| error.to_string())?;
+
+    let current = Current {
+        version: manifest.version.clone(),
+        source: source.to_string(),
+        installed_at: now_seconds(),
+        sha256,
+    };
+    fs::write(
+        plugin_dir.join("current.json"),
+        serde_json::to_vec_pretty(&current).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    let previous = match old_current {
+        Some(old) if old.version != current.version => Some(old),
+        _ => old_previous,
+    }
+    .filter(|old| versions.join(&old.version).is_dir());
+    write_previous(&plugin_dir, previous.as_ref())?;
+
+    Ok(InstalledPlugin {
+        manifest,
+        current,
+        root: version_dir,
+    })
+}
+
+pub fn install_local(
+    app: &AppHandle,
+    zip_path: &Path,
+    source: &str,
+) -> Result<InstalledPlugin, String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    install_local_at(&root, zip_path, source)
+}
+
+pub fn list_at(root: &Path) -> Result<Vec<InstalledPlugin>, String> {
+    let plugins = plugins_root_at(root);
+    if !plugins.exists() {
+        return Ok(Vec::new());
+    }
+    let mut result = Vec::new();
+    for entry in fs::read_dir(&plugins).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        if !entry.file_type().map(|kind| kind.is_dir()).unwrap_or(false) {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        let plugin_dir = entry.path();
+        let Ok(current) = read_current(&plugin_dir) else {
+            continue;
+        };
+        let manifest_path = plugin_dir
+            .join("versions")
+            .join(&current.version)
+            .join("plugin.json");
+        let Ok(manifest) = read_manifest(&manifest_path) else {
+            continue;
+        };
+        let version_dir = plugin_dir.join("versions").join(&current.version);
+        result.push(InstalledPlugin {
+            manifest,
+            current,
+            root: version_dir,
+        });
+    }
+    result.sort_by(|a, b| a.manifest.id.cmp(&b.manifest.id));
+    Ok(result)
+}
+
+pub fn list(app: &AppHandle) -> Result<Vec<InstalledPlugin>, String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    list_at(&root)
+}
+
+pub fn resolve_at(root: &Path, id: &str) -> Result<InstalledPlugin, String> {
+    if !valid_id(id) {
+        return Err("invalid plugin id".into());
+    }
+    let plugin_dir = plugins_root_at(root).join(id);
+    let current = read_current(&plugin_dir)?;
+    let version_dir = plugin_dir.join("versions").join(&current.version);
+    let manifest = read_manifest(&version_dir.join("plugin.json"))?;
+    Ok(InstalledPlugin {
+        manifest,
+        current,
+        root: version_dir,
+    })
+}
+
+pub fn resolve(app: &AppHandle, id: &str) -> Result<InstalledPlugin, String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    resolve_at(&root, id)
+}
+
+pub fn uninstall_at(root: &Path, id: &str) -> Result<(), String> {
+    if !valid_id(id) {
+        return Err("invalid plugin id".into());
+    }
+    let plugin_dir = plugins_root_at(root).join(id);
+    if !plugin_dir.exists() {
+        return Ok(());
+    }
+    let versions = plugin_dir.join("versions");
+    if versions.exists() {
+        fs::remove_dir_all(&versions).map_err(|error| error.to_string())?;
+    }
+    let current = plugin_dir.join("current.json");
+    if current.exists() {
+        fs::remove_file(&current).map_err(|error| error.to_string())?;
+    }
+    let previous = plugin_dir.join("previous.json");
+    if previous.exists() {
+        fs::remove_file(&previous).map_err(|error| error.to_string())?;
+    }
+    // Keep data/ and logs/ so reinstalling can reuse the plugin's local state.
+    if let Ok(entries) = fs::read_dir(&plugin_dir) {
+        for entry in entries.flatten() {
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with(".staging-") && entry.path().is_dir() {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+    Ok(())
+}
+
+pub fn uninstall(app: &AppHandle, id: &str) -> Result<(), String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    uninstall_at(&root, id)
+}
+
+pub fn rollback_at(root: &Path, id: &str) -> Result<InstalledPlugin, String> {
+    if !valid_id(id) {
+        return Err("invalid plugin id".into());
+    }
+    let plugin_dir = plugins_root_at(root).join(id);
+    let current = read_current(&plugin_dir)?;
+    let previous = read_previous(&plugin_dir).ok_or_else(|| "没有可回滚的版本".to_string())?;
+    let versions = plugin_dir.join("versions");
+    let target_root = versions.join(&previous.version);
+    if !target_root.is_dir() {
+        return Err(format!("回滚目标 v{} 不存在", previous.version));
+    }
+    let manifest = read_manifest(&target_root.join("plugin.json"))?;
+    fs::write(
+        plugin_dir.join("current.json"),
+        serde_json::to_vec_pretty(&previous).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    write_previous(&plugin_dir, Some(&current))?;
+    Ok(InstalledPlugin {
+        manifest,
+        current: previous,
+        root: target_root,
+    })
+}
+
+pub fn rollback(app: &AppHandle, id: &str) -> Result<InstalledPlugin, String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    rollback_at(&root, id)
+}
+
+/// Upper bound for a contributed icon. Icons are embedded in `plugin_list`
+/// responses as data URLs, so keep them small.
+const MAX_ICON_BYTES: u64 = 64 * 1024;
+
+/// Read a contributed icon from the package and return it as a `data:` URL.
+/// PNG and SVG only, so the host never embeds unknown content in its own webview.
+fn read_icon(plugin: &InstalledPlugin, relative: &str) -> Result<String, String> {
+    if !safe_relative(relative) {
+        return Err("icon must be a safe relative path".into());
+    }
+    let canonical_root = plugin.root.canonicalize().map_err(|error| error.to_string())?;
+    let canonical = plugin
+        .root
+        .join(relative)
+        .canonicalize()
+        .map_err(|error| error.to_string())?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err("icon escaped package".into());
+    }
+    let meta = canonical.metadata().map_err(|error| error.to_string())?;
+    if meta.len() > MAX_ICON_BYTES {
+        return Err("icon exceeds 64 KiB".into());
+    }
+    let content_type = match canonical
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .map(str::to_ascii_lowercase)
+        .as_deref()
+    {
+        Some("png") => "image/png",
+        Some("svg") => "image/svg+xml",
+        _ => return Err("icon must be a .png or .svg file".into()),
+    };
+    let bytes = fs::read(&canonical).map_err(|error| error.to_string())?;
+    Ok(format!(
+        "data:{content_type};base64,{}",
+        STANDARD.encode(bytes)
+    ))
+}
+
+pub fn view(plugin: &InstalledPlugin) -> PluginView {
+    let menu = &plugin.manifest.contributes.menu;
+    let menu_label = menu
+        .get("label")
+        .and_then(Value::as_str)
+        .unwrap_or(&plugin.manifest.name)
+        .to_string();
+    let menu_order = menu.get("order").and_then(Value::as_i64).unwrap_or(100);
+    let menu_icon = menu
+        .get("icon")
+        .and_then(Value::as_str)
+        .and_then(|relative| read_icon(plugin, relative).ok());
+    let window_ids: Vec<String> = plugin
+        .manifest
+        .contributes
+        .windows
+        .iter()
+        .map(|window| window.id.clone())
+        .collect();
+    // `validate_manifest` already rejects rows that point at a window the plugin
+    // does not contribute, so every row here is openable.
+    let settings_entries = plugin
+        .manifest
+        .contributes
+        .settings
+        .iter()
+        .enumerate()
+        .map(|(index, entry)| EntryView {
+            // Include the manifest index: two rows may point at the same window
+            // and still need distinct ids for the host UI's keys.
+            id: format!("{}#{}", plugin.manifest.id, index),
+            label: if entry.label.trim().is_empty() {
+                plugin.manifest.name.clone()
+            } else {
+                entry.label.clone()
+            },
+            icon: entry
+                .icon
+                .as_deref()
+                .and_then(|relative| read_icon(plugin, relative).ok()),
+            window: entry.window.clone(),
+            order: entry.order,
+        })
+        .collect();
+    let versions = plugin.root.parent();
+    let previous_version = versions.and_then(|versions| {
+        let plugin_dir = versions.parent()?;
+        read_previous(plugin_dir)
+            .filter(|previous| versions.join(&previous.version).is_dir())
+            .map(|previous| previous.version)
+    });
+    PluginView {
+        id: plugin.manifest.id.clone(),
+        name: plugin.manifest.name.clone(),
+        version: plugin.manifest.version.clone(),
+        source: plugin.current.source.clone(),
+        installed_at: plugin.current.installed_at,
+        entry_ui: plugin.manifest.entry.ui.clone(),
+        default_window: window_ids.first().cloned(),
+        window_ids,
+        has_sidecar: plugin.manifest.sidecar.is_some(),
+        menu_label,
+        menu_order,
+        menu_icon,
+        previous_version,
+        settings_entries,
+    }
+}
+
+pub fn read_ui_file(plugin: &InstalledPlugin, relative: &str) -> Result<Vec<u8>, String> {
+    if !safe_relative(relative) {
+        return Err("unsafe plugin asset path".into());
+    }
+    let path = plugin.root.join(relative);
+    let canonical_root = plugin.root.canonicalize().map_err(|error| error.to_string())?;
+    let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+    if !canonical.starts_with(&canonical_root) {
+        return Err("plugin asset escaped package".into());
+    }
+    fs::read(&canonical).map_err(|error| error.to_string())
+}
+
+pub fn content_type(path: &str) -> &'static str {
+    if path.ends_with(".html") {
+        "text/html; charset=utf-8"
+    } else if path.ends_with(".js") {
+        "text/javascript; charset=utf-8"
+    } else if path.ends_with(".css") {
+        "text/css; charset=utf-8"
+    } else if path.ends_with(".svg") {
+        "image/svg+xml"
+    } else if path.ends_with(".png") {
+        "image/png"
+    } else {
+        "application/octet-stream"
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use zip::write::SimpleFileOptions;
+
+    fn make_zip_version(path: &Path, version: &str) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        let manifest = format!(
+            r#"{{
+              "schemaVersion": 1,
+              "id": "com.example.hello",
+              "name": "Hello",
+              "version": "{version}",
+              "engines": {{ "pet": ">=0.1.0, <0.2.0", "api": 1 }},
+              "entry": {{ "ui": "ui/index.html" }},
+              "contributes": {{ "windows": [{{ "id": "hello", "title": "Hello", "width": 600, "height": 400 }}] }},
+              "sidecar": {{ "command": "bin/sidecar.py", "args": [], "health": {{ "path": "/health" }} }}
+            }}"#
+        );
+        zip.start_file("plugin.json", options).unwrap();
+        zip.write_all(manifest.as_bytes()).unwrap();
+        zip.start_file("ui/index.html", options).unwrap();
+        zip.write_all(b"<html>hello</html>").unwrap();
+        zip.start_file("bin/sidecar.py", options).unwrap();
+        zip.write_all(b"print('sidecar')").unwrap();
+        zip.finish().unwrap();
+    }
+
+    fn make_zip(path: &Path) {
+        make_zip_version(path, "0.1.0");
+    }
+
+    /// Build a package from a full manifest plus extra files, for manifest
+    /// validation and contributed-icon tests.
+    fn make_custom_zip(path: &Path, manifest: &str, files: &[(&str, &[u8])]) {
+        let file = fs::File::create(path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        zip.start_file("plugin.json", options).unwrap();
+        zip.write_all(manifest.as_bytes()).unwrap();
+        zip.start_file("ui/index.html", options).unwrap();
+        zip.write_all(b"<html>hello</html>").unwrap();
+        for (name, bytes) in files {
+            zip.start_file(*name, options).unwrap();
+            zip.write_all(bytes).unwrap();
+        }
+        zip.finish().unwrap();
+    }
+
+    fn manifest_with(contributes: &str) -> String {
+        format!(
+            r#"{{
+              "schemaVersion": 1,
+              "id": "com.example.hello",
+              "name": "Hello",
+              "version": "0.1.0",
+              "engines": {{ "pet": ">=0.1.0, <0.2.0", "api": 1 }},
+              "entry": {{ "ui": "ui/index.html" }},
+              "contributes": {{ "windows": [{{ "id": "main", "title": "Main", "width": 600, "height": 400 }}], {contributes} }}
+            }}"#
+        )
+    }
+
+    #[test]
+    fn old_manifest_without_icon_or_settings_still_installs() {
+        let root = tempfile::tempdir().unwrap();
+        let zip_path = root.path().join("old.zip");
+        make_zip(&zip_path);
+        let plugin = install_local_at(root.path(), &zip_path, "local").unwrap();
+        let v = view(&plugin);
+        // 插件没写新字段：图标回落为空，设置行留空，旧插件行为不变。
+        assert_eq!(v.menu_icon, None);
+        assert!(v.settings_entries.is_empty());
+    }
+
+    #[test]
+    fn menu_and_settings_icons_are_read_as_data_urls() {
+        let root = tempfile::tempdir().unwrap();
+        let zip_path = root.path().join("icons.zip");
+        make_custom_zip(
+            &zip_path,
+            &manifest_with(
+                r#"
+                  "menu": { "label": "Hello", "icon": "ui/icon.svg", "order": 5 },
+                  "settings": [
+                    { "label": "管理", "icon": "ui/gear.png", "window": "main", "order": 10 },
+                    { "window": "main" }
+                  ]
+                "#,
+            ),
+            &[
+                ("ui/icon.svg", b"<svg xmlns='http://www.w3.org/2000/svg'/>"),
+                ("ui/gear.png", b"\x89PNG\r\n\x1a\nfake"),
+            ],
+        );
+        let plugin = install_local_at(root.path(), &zip_path, "local").unwrap();
+        let v = view(&plugin);
+        assert_eq!(v.menu_label, "Hello");
+        assert_eq!(v.menu_order, 5);
+        assert!(v.menu_icon.as_deref().unwrap().starts_with("data:image/svg+xml;base64,"));
+        assert_eq!(v.settings_entries.len(), 2);
+        let first = &v.settings_entries[0];
+        assert_eq!(first.label, "管理");
+        assert_eq!(first.window, "main");
+        assert_eq!(first.order, 10);
+        assert!(first.icon.as_deref().unwrap().starts_with("data:image/png;base64,"));
+        // 第二行没写 label：回落为插件名；没写 icon：为空，前端用默认图标。
+        let second = &v.settings_entries[1];
+        assert_eq!(second.label, "Hello");
+        assert_eq!(second.icon, None);
+        // 两行指向同一个窗口，id 仍必须不同。
+        assert_ne!(first.id, second.id);
+    }
+
+    #[test]
+    fn rejects_unsafe_or_unopenable_contributions() {
+        let root = tempfile::tempdir().unwrap();
+        let cases: [(&str, String); 4] = [
+            (
+                "window not contributed",
+                manifest_with(r#""settings": [{ "label": "x", "window": "nope" }]"#),
+            ),
+            (
+                "settings.icon must be a safe relative path",
+                manifest_with(r#""settings": [{ "label": "x", "window": "main", "icon": "../secret.png" }]"#),
+            ),
+            (
+                "menu.icon must be a safe relative path",
+                manifest_with(r#""menu": { "icon": "C:\\icons\\a.png" }"#),
+            ),
+            (
+                "menu.icon must be a safe relative path",
+                manifest_with(r#""menu": { "icon": "" }"#),
+            ),
+        ];
+        for (expected, manifest) in cases {
+            let zip_path = root.path().join("bad.zip");
+            make_custom_zip(&zip_path, &manifest, &[]);
+            let error = install_local_at(root.path(), &zip_path, "local").err().unwrap();
+            assert!(error.contains(expected), "{error} should mention {expected}");
+        }
+    }
+
+    #[test]
+    fn unreadable_or_oversized_icon_falls_back_to_default_instead_of_failing() {
+        let root = tempfile::tempdir().unwrap();
+        let zip_path = root.path().join("fallback.zip");
+        make_custom_zip(
+            &zip_path,
+            &manifest_with(
+                r#"
+                  "menu": { "icon": "ui/missing.png" },
+                  "settings": [{ "label": "x", "window": "main", "icon": "ui/notes.txt" }]
+                "#,
+            ),
+            &[("ui/notes.txt", b"not an icon")],
+        );
+        let plugin = install_local_at(root.path(), &zip_path, "local").unwrap();
+        let v = view(&plugin);
+        // 图标读不到或类型不支持：装得上，只是回落到宿主默认图标。
+        assert_eq!(v.menu_icon, None);
+        assert_eq!(v.settings_entries[0].icon, None);
+    }
+
+    #[test]
+    fn oversized_icon_is_ignored() {
+        let root = tempfile::tempdir().unwrap();
+        let zip_path = root.path().join("big.zip");
+        make_custom_zip(
+            &zip_path,
+            &manifest_with(r#""menu": { "icon": "ui/big.png" }"#),
+            &[("ui/big.png", &vec![0u8; 65 * 1024])],
+        );
+        let plugin = install_local_at(root.path(), &zip_path, "local").unwrap();
+        assert_eq!(view(&plugin).menu_icon, None);
+    }
+
+    #[test]
+    fn installs_lists_and_uninstalls() {
+        let root = tempfile::tempdir().unwrap();
+        let zip_path = root.path().join("hello.zip");
+        make_zip(&zip_path);
+        let installed = install_local_at(root.path(), &zip_path, "local").unwrap();
+        assert_eq!(installed.manifest.id, "com.example.hello");
+        assert!(installed.root.join("ui/index.html").is_file());
+        let list = list_at(root.path()).unwrap();
+        assert_eq!(list.len(), 1);
+        assert_eq!(list[0].manifest.version, "0.1.0");
+        let data_dir = root
+            .path()
+            .join("plugins/com.example.hello/data");
+        fs::create_dir_all(&data_dir).unwrap();
+        fs::write(data_dir.join("keep.txt"), b"keep").unwrap();
+        uninstall_at(root.path(), "com.example.hello").unwrap();
+        assert!(list_at(root.path()).unwrap().is_empty());
+        assert!(data_dir.join("keep.txt").is_file());
+    }
+
+    #[test]
+    fn keeps_previous_version_and_rolls_back() {
+        let root = tempfile::tempdir().unwrap();
+        let old_zip = root.path().join("old.zip");
+        let new_zip = root.path().join("new.zip");
+        make_zip_version(&old_zip, "0.1.0");
+        make_zip_version(&new_zip, "0.2.0");
+        install_local_at(root.path(), &old_zip, "local").unwrap();
+        install_local_at(root.path(), &new_zip, "local").unwrap();
+
+        let first_view = view(&list_at(root.path()).unwrap()[0]);
+        assert_eq!(first_view.version, "0.2.0");
+        assert_eq!(first_view.previous_version.as_deref(), Some("0.1.0"));
+
+        let rolled = rollback_at(root.path(), "com.example.hello").unwrap();
+        assert_eq!(rolled.manifest.version, "0.1.0");
+        let second_view = view(&list_at(root.path()).unwrap()[0]);
+        assert_eq!(second_view.version, "0.1.0");
+        assert_eq!(second_view.previous_version.as_deref(), Some("0.2.0"));
+
+        let rolled = rollback_at(root.path(), "com.example.hello").unwrap();
+        assert_eq!(rolled.manifest.version, "0.2.0");
+    }
+
+    #[test]
+    fn rejects_path_traversal_and_bad_engine() {
+        let root = tempfile::tempdir().unwrap();
+        let zip_path = root.path().join("bad.zip");
+        let file = fs::File::create(&zip_path).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        zip.start_file("../escape.txt", options).unwrap();
+        zip.write_all(b"no").unwrap();
+        zip.finish().unwrap();
+        assert!(install_local_at(root.path(), &zip_path, "local").is_err());
+    }
+}

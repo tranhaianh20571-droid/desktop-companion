@@ -1,0 +1,28 @@
+{
+  "schemaVersion": 1,
+  "id": "com.desktopcompanion.todo",
+  "name": "待办",
+  "version": "0.1.0",
+  "engines": { "pet": ">=0.1.0, <0.2.0", "api": 1 },
+  "entry": { "ui": "ui/index.html" },
+  "contributes": {
+    "menu": { "label": "待办", "order": 10 },
+    "windows": [
+      { "id": "board", "title": "待办 · 桌面伙伴", "width": 900, "height": 640, "minWidth": 480, "minHeight": 360 }
+    ]
+  },
+  "permissions": { "sidecar": true, "notifications": true },
+  "sidecar": {
+    "command": "bin/todo_sidecar.py",
+    "args": ["--port", "${port}", "--log-file", "${logFile}", "--data-dir", "${dataDir}"],
+    "health": { "path": "/health" },
+    "restart": { "maxAttempts": 3, "backoffMs": 1000 },
+    "singleton": true,
+    "endpoints": [
+      { "id": "tasks.list", "method": "GET", "path": "/api/tasks", "timeoutMs": 10000, "maxBytes": 1048576 },
+      { "id": "tasks.action", "method": "POST", "path": "/api/tasks/{id}", "timeoutMs": 10000, "maxBytes": 1048576 },
+      { "id": "migration.plan", "method": "GET", "path": "/api/migration/plan", "timeoutMs": 10000, "maxBytes": 1048576 },
+      { "id": "migration.dry-run", "method": "POST", "path": "/api/migration/dry-run", "timeoutMs": 30000, "maxBytes": 1048576 }
+    ]
+  }
+}
