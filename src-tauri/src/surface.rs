@@ -41,8 +41,8 @@ impl SurfaceMode {
             Self::Pet => (128.0, 128.0),
             // 菜单 200×240 上限，左右各留 12px 给阴影，另留桌宠和摆位间距。
             Self::Menu => (224.0, 424.0 + MENU_ROW_HEIGHT * extra_rows),
-            // 设置窗口 320×346，左右各留 12px 给阴影，另留贴桌宠的间距。
-            Self::Settings => (344.0, 542.0 + SETTINGS_ROW_HEIGHT * extra_rows),
+            // 设置窗口 320×292，左右各留 12px 给阴影，另留贴桌宠的间距。
+            Self::Settings => (344.0, 488.0 + SETTINGS_ROW_HEIGHT * extra_rows),
             Self::Panel => (420.0, 620.0),
         }
     }
@@ -331,12 +331,12 @@ mod tests {
     fn contributed_rows_grow_menu_and_settings_but_not_pet_or_panel() {
         // 不加行：尺寸与改动前完全一致。
         assert_eq!(SurfaceMode::Menu.logical_size(0), (224.0, 424.0));
-        assert_eq!(SurfaceMode::Settings.logical_size(0), (344.0, 542.0));
+        assert_eq!(SurfaceMode::Settings.logical_size(0), (344.0, 488.0));
         assert_eq!(SurfaceMode::Pet.logical_size(0), (128.0, 128.0));
         assert_eq!(SurfaceMode::Panel.logical_size(0), (420.0, 620.0));
         // 每行：菜单 +40，设置 +54；宽度不变。
         assert_eq!(SurfaceMode::Menu.logical_size(3), (224.0, 424.0 + 120.0));
-        assert_eq!(SurfaceMode::Settings.logical_size(2), (344.0, 542.0 + 108.0));
+        assert_eq!(SurfaceMode::Settings.logical_size(2), (344.0, 488.0 + 108.0));
         // 桌宠与面板不受影响。
         assert_eq!(SurfaceMode::Pet.logical_size(5), (128.0, 128.0));
         assert_eq!(SurfaceMode::Panel.logical_size(5), (420.0, 620.0));

@@ -11,7 +11,6 @@ function renderSettings(pluginRows: SettingsRow[] = []) {
     showQuips: true,
     onToggleLock: vi.fn(),
     onToggleQuips: vi.fn(),
-    onOpenModel: vi.fn(),
     onQuit: vi.fn(),
     onClose: vi.fn(),
   }
@@ -27,12 +26,10 @@ const buttonTexts = () =>
 afterEach(cleanup)
 
 describe('设置窗口', () => {
-  it('只保留一个模型设置入口，点击后打开独立设置；没有插件行时不显示插件入口', () => {
-    const props = renderSettings()
-    const modelSettings = screen.getByRole('button', { name: '模型设置…' })
-    expect(buttonTexts()).toEqual(['关闭设置', '模型设置…', '退出桌宠'])
-    fireEvent.click(modelSettings)
-    expect(props.onOpenModel).toHaveBeenCalledOnce()
+  it('没有插件行时只有开关、退出和关闭，不再有模型入口', () => {
+    renderSettings()
+    expect(screen.queryByRole('button', { name: /模型/ })).toBeNull()
+    expect(buttonTexts()).toEqual(['关闭设置', '退出桌宠'])
     expect(screen.getByTitle('开启后小鲸鱼固定在桌面，不能拖动')).toBeTruthy()
     expect(screen.getByTitle('关闭后左键点击小鲸鱼不说话')).toBeTruthy()
   })
@@ -44,7 +41,7 @@ describe('设置窗口', () => {
     expect(row.querySelector('img')?.getAttribute('src')).toBe(ICON)
     fireEvent.click(row)
     expect(open).toHaveBeenCalledOnce()
-    expect(buttonTexts()).toEqual(['关闭设置', '模型设置…', '待办管理', '退出桌宠'])
+    expect(buttonTexts()).toEqual(['关闭设置', '待办管理', '退出桌宠'])
   })
 
   it('插件没提供图标时该行用宿主默认图标', () => {
@@ -59,7 +56,7 @@ describe('设置窗口', () => {
       { id: 'a', label: '甲', icon: null, open: vi.fn() },
       { id: 'b', label: '乙', icon: null, open: vi.fn() },
     ])
-    expect(buttonTexts()).toEqual(['关闭设置', '模型设置…', '甲', '乙', '退出桌宠'])
+    expect(buttonTexts()).toEqual(['关闭设置', '甲', '乙', '退出桌宠'])
   })
 
   it('开关、退出和关闭分别调用现有回调', () => {

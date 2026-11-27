@@ -374,19 +374,19 @@ mod tests {
     #[test]
     fn scans_zip_and_sig_pairs_and_marks_missing_signature() {
         let dir = tempfile::tempdir().unwrap();
-        fs::write(dir.path().join("coach-0.1.0.zip"), plugin_zip("com.example.coach", "0.1.0")).unwrap();
-        fs::write(dir.path().join("coach-0.1.0.sig"), "00".repeat(64)).unwrap();
+        fs::write(dir.path().join("alpha-0.1.0.zip"), plugin_zip("com.example.alpha", "0.1.0")).unwrap();
+        fs::write(dir.path().join("alpha-0.1.0.sig"), "00".repeat(64)).unwrap();
         fs::write(dir.path().join("other-0.1.0.zip"), plugin_zip("com.example.other", "0.1.0")).unwrap();
 
         let catalog = scan_dir(|_, _| true, dir.path(), &[]);
         assert_eq!(catalog.entries.len(), 2);
-        let coach = catalog
+        let alpha = catalog
             .entries
             .iter()
-            .find(|entry| entry.id == "com.example.coach")
+            .find(|entry| entry.id == "com.example.alpha")
             .unwrap();
-        assert!(coach.verified && coach.installable);
-        assert_eq!(coach.action, "install");
+        assert!(alpha.verified && alpha.installable);
+        assert_eq!(alpha.action, "install");
         let other = catalog
             .entries
             .iter()

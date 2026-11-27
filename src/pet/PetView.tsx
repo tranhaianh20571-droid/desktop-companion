@@ -10,7 +10,7 @@ import { isDrag, type Point } from './gesture'
 import { pickQuip } from './quips'
 import { menuBox, popupBox, settingsBox } from './popupLayout'
 import { PetSettings } from './PetSettings'
-import { CoachIcon, PluginIcon, SettingsIcon, StoreIcon } from './PetIcons'
+import { PluginIcon, SettingsIcon, StoreIcon } from './PetIcons'
 import { fitScale, readDisplayedViewport, type PetViewport } from './viewport'
 import whaleSprite from './sprites/whale.png'
 
@@ -150,27 +150,6 @@ export function PetView({ config, onConfigChange }: Props) {
       onConfigChange(next)
     } catch { say('设置没保存上，请重试。') }
   }
-  const openingCoach = useRef(false)
-  const openCoach = async () => {
-    if (openingCoach.current) return
-    openingCoach.current = true
-    try {
-      await changeSurface('pet')
-      await bridge.openCoachWindow()
-    } catch {
-      say('暂时无法打开复盘窗口，请重试。')
-    } finally {
-      openingCoach.current = false
-    }
-  }
-  const openModelSettings = async () => {
-    try {
-      await changeSurface('pet')
-      await bridge.openSettingsWindow()
-    } catch {
-      say('暂时无法打开模型设置，请重试。')
-    }
-  }
   // 插件贡献到设置浮层的行：点击收起浮层，打开该插件清单里指向的窗口。
   const openSettingsEntry = async (pluginId: string, windowId: string) => {
     try {
@@ -224,10 +203,6 @@ export function PetView({ config, onConfigChange }: Props) {
     }))
   const items: MenuItem[] = [
     ...pluginItems,
-    {
-      id: 'coach', label: 'AI 协作复盘', icon: svgIcon(<CoachIcon className="ctx-menu__icon" />), primary: true,
-      onSelect: () => { void openCoach() },
-    },
     {
       id: 'plugin-store', label: '插件商店', icon: svgIcon(<StoreIcon className="ctx-menu__icon" />),
       onSelect: () => { void openPluginStore() },
@@ -356,7 +331,6 @@ export function PetView({ config, onConfigChange }: Props) {
         <PetSettings locked={locked} showQuips={showQuips} pluginRows={settingsRows}
           onToggleLock={() => { void saveConfig({ lockPosition: !locked }) }}
           onToggleQuips={() => { void saveConfig({ showQuips: !showQuips }) }}
-          onOpenModel={() => { void openModelSettings() }}
           onQuit={() => { void bridge.quitApp() }}
           onClose={() => { void closePanel() }} />
       </div>}

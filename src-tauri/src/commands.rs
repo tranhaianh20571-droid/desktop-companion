@@ -208,64 +208,6 @@ pub fn open_panel(app: AppHandle, plugin_id: String) -> Result<(), String> {
     Ok(())
 }
 
-/// Open the one review window, or bring it back when minimized.
-#[tauri::command]
-pub async fn open_coach_window(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
-    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
-
-    if window.label() != "pet" {
-        return Err("此入口仅供桌宠使用。".into());
-    }
-    let unavailable = || "暂时无法打开复盘窗口。".to_string();
-    if let Some(coach) = app.get_webview_window("coach") {
-        coach.unminimize().map_err(|_| unavailable())?;
-        coach.show().map_err(|_| unavailable())?;
-        return coach.set_focus().map_err(|_| unavailable());
-    }
-    WebviewWindowBuilder::new(
-        &app,
-        "coach",
-        WebviewUrl::App("index.html?window=coach".into()),
-    )
-    .title("AI 协作复盘 · 桌面伙伴")
-    .inner_size(960.0, 720.0)
-    .min_inner_size(460.0, 500.0)
-    .resizable(true)
-    .center()
-    .build()
-    .map_err(|_| unavailable())?;
-    Ok(())
-}
-
-/// Open the one model-settings window from the pet's Settings popup or the review window.
-#[tauri::command]
-pub async fn open_settings_window(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
-    use tauri::{Manager, WebviewUrl, WebviewWindowBuilder};
-
-    if !matches!(window.label(), "pet" | "coach") {
-        return Err("此入口仅供桌宠使用。".into());
-    }
-    let unavailable = || "暂时无法打开模型设置。".to_string();
-    if let Some(settings) = app.get_webview_window("settings") {
-        settings.unminimize().map_err(|_| unavailable())?;
-        settings.show().map_err(|_| unavailable())?;
-        return settings.set_focus().map_err(|_| unavailable());
-    }
-    WebviewWindowBuilder::new(
-        &app,
-        "settings",
-        WebviewUrl::App("index.html?window=settings".into()),
-    )
-    .title("模型设置 · 桌面伙伴")
-    .inner_size(560.0, 640.0)
-    .min_inner_size(420.0, 480.0)
-    .resizable(true)
-    .center()
-    .build()
-    .map_err(|_| unavailable())?;
-    Ok(())
-}
-
 /// Open the one plugin manager window. Used by the menu command and the
 /// `PET_PLUGIN_STORE=1` test hook.
 pub fn open_plugins_store(app: &AppHandle) -> Result<(), String> {
@@ -295,7 +237,7 @@ pub fn open_plugins_store(app: &AppHandle) -> Result<(), String> {
 /// Open the one plugin manager window from the pet menu.
 #[tauri::command]
 pub async fn open_plugins_window(app: AppHandle, window: WebviewWindow) -> Result<(), String> {
-    if !matches!(window.label(), "pet" | "settings" | "coach") {
+    if window.label() != "pet" {
         return Err("此入口仅供桌宠使用。".into());
     }
     open_plugins_store(&app)

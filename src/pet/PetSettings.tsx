@@ -1,5 +1,5 @@
 import {
-  ChatIcon, ChevronRightIcon, CloseIcon, ExitIcon, LockClosedIcon, LockOpenIcon, SparkleIcon, TodoIcon,
+  ChatIcon, ChevronRightIcon, CloseIcon, ExitIcon, LockClosedIcon, LockOpenIcon, TodoIcon,
 } from './PetIcons'
 import { SeaAmbient } from '@/components/SeaAmbient'
 import whaleSprite from './sprites/whale.png'
@@ -19,12 +19,11 @@ interface Props {
   pluginRows: SettingsRow[]
   onToggleLock: () => void
   onToggleQuips: () => void
-  onOpenModel: () => void
   onQuit: () => void
   onClose: () => void
 }
 
-export function PetSettings({ locked, showQuips, pluginRows, onToggleLock, onToggleQuips, onOpenModel, onQuit, onClose }: Props) {
+export function PetSettings({ locked, showQuips, pluginRows, onToggleLock, onToggleQuips, onQuit, onClose }: Props) {
   return (
     <section className="pet-panel pet-settings" aria-label="设置" onKeyDown={(event) => {
       if (event.key === 'Escape') { event.stopPropagation(); onClose() }
@@ -64,12 +63,6 @@ export function PetSettings({ locked, showQuips, pluginRows, onToggleLock, onTog
               aria-label="点击说话" checked={showQuips} onChange={onToggleQuips} />
           </label>
         </div>
-
-        <button className="pet-settings__model-row" type="button" title="打开模型设置窗口" onClick={onOpenModel}>
-          <SparkleIcon className="pet-settings__model-icon" />
-          <span className="pet-settings__model-title">模型设置…</span>
-          <ChevronRightIcon className="pet-settings__chevron" />
-        </button>
 
         {pluginRows.map((row) => (
           <button key={row.id} className="pet-settings__model-row pet-settings__plugin-row" type="button"

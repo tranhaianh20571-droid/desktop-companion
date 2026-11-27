@@ -51,17 +51,18 @@ function fittedBox(surface: Surface, maxWidth: number, height: number): PopupBox
 }
 
 export const MENU_SIZE = { width: 200, height: 240 }
-export const SETTINGS_SIZE = { width: 320, height: 346 }
+export const SETTINGS_SIZE = { width: 320, height: 292 }
 /** 插件贡献的一行设置项高度：46px 行 + 8px 上边距，与 `.pet-settings__model-row` 一致。 */
 export const SETTINGS_ROW_HEIGHT = 54
 
 export function menuBox(s: Surface, itemCount = 3): PopupBox {
-  // head + divider + padding 55px, then 40px per row. Rows beyond the base four
-  // (one plugin + three host entries) grow the popup instead of being clipped.
+  // head + divider + padding 55px, then 40px per row. Rows beyond the base
+  // three (one plugin + plugin store + settings) grow the popup instead of
+  // being clipped.
   const height = Math.max(160, 55 + itemCount * 40)
   return fittedBox(s, MENU_SIZE.width, height)
 }
-/** 设置浮层：基线 346px 已含一条插件行，多出的插件行每行加 54px。 */
+/** 设置浮层：基线 292px 已含一条插件行，多出的插件行每行加 54px。 */
 export const settingsBox = (s: Surface, pluginRows = 1): PopupBox =>
   fittedBox(s, SETTINGS_SIZE.width, SETTINGS_SIZE.height + SETTINGS_ROW_HEIGHT * Math.max(0, pluginRows - 1))
 /** 待办浮层用满所在一侧的高度，至少 300px，不够就放左侧。 */

@@ -2,11 +2,7 @@
 // main 进程只做原生能力：透明窗、拖动区、鼠标穿透、系统托盘、窗口位置持久化。
 // 业务判断（插件、看板、台词）不在这一层。
 
-mod coach;
-mod coach_ai;
-mod coach_insights;
 mod commands;
-mod llm;
 mod noticehub;
 mod plugin_host;
 mod plugin_registry;
@@ -16,7 +12,6 @@ mod plugin_store;
 #[cfg(windows)]
 mod raster_probe;
 mod surface;
-mod templates;
 mod window;
 
 use std::collections::HashSet;
@@ -40,7 +35,6 @@ pub fn run() {
         })
         .manage(commands::ClickThrough::default())
         .manage(surface::PetSurfaceState::default())
-        .manage(coach_ai::AiState::default())
         .manage(plugin_host::PluginState::default())
         .manage(plugin_sidecar::SidecarState::default())
         .setup(|app| {
@@ -140,23 +134,7 @@ pub fn run() {
             commands::get_app_config,
             commands::set_app_config,
             commands::open_source_url,
-            commands::open_coach_window,
-            coach::coach_snapshot,
-            coach_insights::coach_insights,
-            coach_ai::ai_prepare,
-            coach_ai::ai_send,
-            coach_ai::ai_discard,
-            commands::open_settings_window,
             commands::open_plugins_window,
-            llm::get_model_settings,
-            llm::save_model_settings,
-            llm::test_model_connection,
-            templates::list_templates,
-            templates::save_template,
-            templates::delete_template,
-            templates::use_template,
-            templates::export_templates,
-            templates::import_templates,
             commands::open_panel,
             commands::close_panel,
             commands::quit_app,
@@ -171,4 +149,43 @@ pub fn run() {
         ])
         .run(tauri::generate_context!())
         .expect("桌面伙伴启动失败");
+}
+
+#[cfg(test)]
+mod tests {
+    /// Names are assembled from pieces so this test never matches itself when
+    /// the boundary gate scans the host source.
+    #[test]
+    fn host_has_no_review_commands() {
+        let build = include_str!("../build.rs");
+        let lib = include_str!("lib.rs");
+        let removed = [
+            "open_".to_string() + "coa" + "ch" + "_window",
+            "coa".to_string() + "ch" + "_snapshot",
+            "coa".to_string() + "ch" + "_insights",
+            "ai_".to_string() + "prepare",
+            "ai_".to_string() + "send",
+            "ai_".to_string() + "discard",
+            "open_".to_string() + "settings" + "_window",
+            "get_model_".to_string() + "settings",
+            "save_model_".to_string() + "settings",
+            "test_model_".to_string() + "connection",
+            "list_".to_string() + "templa" + "tes",
+            "save_".to_string() + "templa" + "te",
+            "delete_".to_string() + "templa" + "te",
+            "use_".to_string() + "templa" + "te",
+            "export_".to_string() + "templa" + "tes",
+            "import_".to_string() + "templa" + "tes",
+        ];
+        for command in removed {
+            assert!(
+                !build.contains(&command),
+                "build.rs still registers {command}"
+            );
+            assert!(
+                !lib.contains(&command),
+                "lib.rs still registers {command}"
+            );
+        }
+    }
 }

@@ -3,31 +3,6 @@
 
 import { invoke, isTauri } from '@tauri-apps/api/core'
 import type { AppConfig, WindowPosition } from './config'
-import type { AiResult, AiTask, CoachDays, CoachInsights, CoachSnapshot, ModelSettings, ModelSettingsInput, ConnectionReport, Preview, Template, TemplateInput } from '@/coach/types'
-
-// Review-window and settings-window commands keep native error codes so views can map them.
-export function getCoachSnapshot(days: CoachDays, project: string | null, conversation: string | null): Promise<CoachSnapshot> {
-  return invoke<CoachSnapshot>('coach_snapshot', { days, project, conversation })
-}
-export const coachApi = {
-  insights: (days: CoachDays, project: string | null, conversation: string | null) =>
-    invoke<CoachInsights>('coach_insights', { days, project, conversation }),
-  prepare: (task: AiTask) => invoke<Preview>('ai_prepare', { task }),
-  send: (id: string, keep: string[]) => invoke<AiResult>('ai_send', { id, keep }),
-  discard: (id: string) => invoke<void>('ai_discard', { id }),
-  templates: () => invoke<Template[]>('list_templates'),
-  saveTemplate: (template: TemplateInput) => invoke<Template>('save_template', { template }),
-  deleteTemplate: (id: string) => invoke<void>('delete_template', { id }),
-  useTemplate: (id: string) => invoke<void>('use_template', { id }),
-  exportTemplates: () => invoke<string>('export_templates'),
-  importTemplates: (markdown: string) => invoke<number>('import_templates', { markdown }),
-  openSettings: () => invoke<void>('open_settings_window'),
-}
-export const modelApi = {
-  get: () => invoke<ModelSettings>('get_model_settings'),
-  save: (settings: ModelSettingsInput) => invoke<ModelSettings>('save_model_settings', { settings }),
-  test: (settings: ModelSettingsInput) => invoke<ConnectionReport>('test_model_connection', { settings }),
-}
 
 export interface PetSurface {
   mode: 'pet' | 'menu' | 'settings' | 'panel'
@@ -93,9 +68,7 @@ async function call<T>(command: string, args?: Record<string, unknown>): Promise
   }
 }
 
-export const bridge: ShellBridge & { openCoachWindow(): Promise<void>; openSettingsWindow(): Promise<void> } = {
-  openCoachWindow: () => call<void>('open_coach_window'),
-  openSettingsWindow: () => call<void>('open_settings_window'),
+export const bridge: ShellBridge = {
   setClickThrough: (enabled) => call<void>('set_click_through', { enabled }),
   saveWindowPosition: (pos) => call<void>('save_window_position', { pos }),
   loadWindowPosition: () => call<WindowPosition | null>('load_window_position'),

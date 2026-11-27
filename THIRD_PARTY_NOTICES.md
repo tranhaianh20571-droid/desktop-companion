@@ -2,12 +2,12 @@
 
 ## Microsoft AI Engineering Coach
 
-The review window's detection rules, thresholds, flow score, Skill Finder fingerprinting and the
-untrusted-data guard text are adapted from Microsoft AI Engineering Coach,
-<https://github.com/microsoft/AI-Engineering-Coach>, commit `e8e2eec51c8cc37ea166a48677efb49f73736a6a`.
-Adapted code lives in `src-tauri/src/coach_insights.rs` and `src-tauri/src/coach_ai.rs`.
-Thresholds changed for ZCode (Chinese character weighting, agentic turn lengths) are noted next to
-each rule. This project is not affiliated with or endorsed by Microsoft.
+This host no longer contains the review feature. Its detection rules, thresholds, flow score,
+Skill Finder fingerprinting and the untrusted-data guard text were adapted from Microsoft AI
+Engineering Coach, <https://github.com/microsoft/AI-Engineering-Coach>, commit
+`e8e2eec51c8cc37ea166a48677efb49f73736a6a`, and now live in the separate
+`desktop-companion-coach-plugin` repository; see that repository's `NOTICE.md` for the full
+attribution. This project is not affiliated with or endorsed by Microsoft.
 
 ```
 MIT License

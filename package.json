@@ -9,7 +9,7 @@
     "build": "tsc --noEmit && vite build",
     "preview": "vite preview",
     "tauri": "tauri",
-    "test": "vitest run",
+    "test": "npm run check:boundary && vitest run",
     "check:boundary": "node scripts/check-host-boundary.mjs",
     "check:boundary:report": "node scripts/check-host-boundary.mjs --report"
   },

@@ -23,7 +23,7 @@ describe('设置浮层摆放', () => {
   it('完整放在桌宠上方或下方，不出窗口', () => {
     const s = { width: 324, height: 492, petX: 196 }
     expect(settingsBox({ ...s, petY: 0 })).toEqual({ left: 2, top: 140, width: SETTINGS_SIZE.width, height: SETTINGS_SIZE.height })
-    expect(settingsBox({ ...s, petY: 364 })).toEqual({ left: 2, top: 6, width: SETTINGS_SIZE.width, height: SETTINGS_SIZE.height })
+    expect(settingsBox({ ...s, petY: 364 })).toEqual({ left: 2, top: 60, width: SETTINGS_SIZE.width, height: SETTINGS_SIZE.height })
     for (const petY of [0, 364]) {
       const box = settingsBox({ ...s, petY })
       expect(box.height).toBe(SETTINGS_SIZE.height)

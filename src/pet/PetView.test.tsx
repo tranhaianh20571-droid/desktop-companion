@@ -3,18 +3,17 @@ import { cleanup, fireEvent, render, screen, waitFor } from '@testing-library/re
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest'
 import { PetView } from './PetView'
 import { DEFAULT_CONFIG } from '@/shell/config'
-import { bridge, modelApi, petDrag, setPetSurface } from '@/shell/ipc'
+import { bridge, petDrag, setPetSurface } from '@/shell/ipc'
 import { pluginApi } from '@/shell/pluginApi'
 
 const layout = (mode: string) => {
-  const size: Record<string, [number, number]> = { pet: [128, 128], menu: [224, 424], settings: [344, 542], panel: [420, 620] }
+  const size: Record<string, [number, number]> = { pet: [128, 128], menu: [224, 424], settings: [344, 488], panel: [420, 620] }
   const [width, height] = size[mode]
   return { mode, width, height, petX: width - 128, petY: height - 128 }
 }
 vi.mock('@/shell/ipc', () => ({
   setPetSurface: vi.fn(async (mode: string) => layout(mode)),
-  bridge: { openCoachWindow: vi.fn(async () => undefined), openSettingsWindow: vi.fn(async () => undefined), openPanel: vi.fn(), closePanel: vi.fn(), quitApp: vi.fn(), setAppConfig: vi.fn(async () => undefined) },
-  modelApi: { get: vi.fn(async () => ({ endpoint: 'https://api.example.com', model: 'qwen3-max', temperature: 0.3, timeoutSecs: 30, useSystemProxy: false, previewBeforeSend: true, hasKey: true, configured: true, endpointHost: 'api.example.com' })), save: vi.fn(), test: vi.fn() },
+  bridge: { openPanel: vi.fn(), closePanel: vi.fn(), quitApp: vi.fn(), setAppConfig: vi.fn(async () => undefined) },
   petDrag: {
     begin: vi.fn(async () => ({ x: 1000, y: 500, scaleFactor: 1.5 })),
     move: vi.fn(async () => undefined),
@@ -94,13 +93,13 @@ describe('右键开关菜单', () => {
     expect(document.activeElement).toBe(screen.getByRole('menuitem', { name: '设置' }))
   })
 
-  it('菜单提供已安装插件、复盘、插件商店和设置四个入口', async () => {
+  it('菜单只由插件清单与宿主基础入口组成', async () => {
     render(<PetView config={DEFAULT_CONFIG} onConfigChange={() => {}} />)
     fireEvent.contextMenu(whale())
     await screen.findByRole('menu')
     await screen.findByRole('menuitem', { name: '待办' })
     expect(screen.getAllByRole('menuitem').map((b) => b.textContent))
-      .toEqual(['待办', 'AI 协作复盘', '插件商店', '设置'])
+      .toEqual(['待办', '插件商店', '设置'])
   })
 
   it('菜单里已安装插件用插件自带的图标，不是宿主默认图标', async () => {
@@ -131,16 +130,6 @@ describe('右键开关菜单', () => {
     await screen.findByRole('menu')
     expect(await screen.findByRole('menuitem', { name: '笔记' })).toBeTruthy()
     expect(setPetSurface).toHaveBeenLastCalledWith('menu', 1)
-  })
-
-  it('打开独立复盘窗口时收起菜单', async () => {
-    render(<PetView config={DEFAULT_CONFIG} onConfigChange={() => {}} />)
-    fireEvent.contextMenu(whale())
-    fireEvent.click(await screen.findByRole('menuitem', { name: 'AI 协作复盘' }))
-    await waitFor(() => expect(bridge.openCoachWindow).toHaveBeenCalledOnce())
-    expect(setPetSurface).toHaveBeenLastCalledWith('pet', 0)
-    expect(screen.queryByRole('menu')).toBeNull()
-    expect(screen.queryByRole('region', { name: '同窗待办' })).toBeNull()
   })
 
   it('插件商店入口打开插件窗口并收起菜单', async () => {
@@ -238,16 +227,6 @@ describe('设置', () => {
     await waitFor(() => expect(bridge.setAppConfig).toHaveBeenLastCalledWith(expect.objectContaining({ lockPosition: true, showQuips: false })))
     fireEvent.click(screen.getByRole('button', { name: '退出桌宠' }))
     expect(bridge.quitApp).toHaveBeenCalledOnce()
-    expect(modelApi.get).not.toHaveBeenCalled()
-  })
-
-  it('模型设置在独立窗口打开，并收起设置浮层', async () => {
-    render(<PetView config={DEFAULT_CONFIG} onConfigChange={() => {}} />)
-    fireEvent.contextMenu(whale())
-    fireEvent.click(await screen.findByRole('menuitem', { name: '设置' }))
-    fireEvent.click(await screen.findByRole('button', { name: /模型设置/ }))
-    await waitFor(() => expect(bridge.openSettingsWindow).toHaveBeenCalledOnce())
-    expect(setPetSurface).toHaveBeenLastCalledWith('pet', 0)
   })
 
   it('待办管理是插件清单声明的设置行，点击打开该插件的 management 窗口', async () => {

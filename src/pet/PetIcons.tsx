@@ -22,14 +22,6 @@ export function TodoIcon({ className }: IconProps) {
   )
 }
 
-export function CoachIcon({ className }: IconProps) {
-  return (
-    <Icon className={className}>
-      <path d="M16 7h6v6" /><path d="m22 7-8.5 8.5-5-5L2 17" />
-    </Icon>
-  )
-}
-
 export function PluginIcon({ className }: IconProps) {
   return (
     <Icon className={className}>
