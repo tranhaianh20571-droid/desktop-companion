@@ -19,6 +19,8 @@ export interface PluginInfo {
   name: string
   version: string
   source: string
+  /** `ok`、`modified` 或 `unknown`（旧安装尚未生成文件清单）。 */
+  integrity: string
   installedAt: number
   entryUi: string
   windowIds: string[]
@@ -37,15 +39,34 @@ export interface PluginInfo {
   settingsEntries: PluginSettingsEntry[]
 }
 
+/** One installable package discovered in the official drop-in directory. */
 export interface StoreEntry {
   id: string
   name: string
   version: string
-  summary: string
-  official: boolean
+  /** Absolute package path; sent back to `plugin_store_install`. */
+  zipPath: string
+  sha256: string
+  sizeBytes: number
+  /** True only when the matching `.sig` verifies against the embedded key. */
+  verified: boolean
   installable: boolean
+  /** `install` | `update` | `repair` | `same` | `downgrade` | `blocked`. */
+  action: string
+  reason?: string | null
   permissions: string[]
   windowIds: string[]
+  hasSidecar: boolean
+  compatible: boolean
+  installedVersion?: string | null
+}
+
+/** Catalog payload; `error` is separate so the installed list stays usable. */
+export interface StoreCatalog {
+  directory?: string | null
+  error?: string | null
+  problems: string[]
+  entries: StoreEntry[]
 }
 
 export const pluginApi = {
@@ -56,8 +77,8 @@ export const pluginApi = {
     invoke<PluginInfo>('plugin_install_local', { zipPath }),
   uninstall: (pluginId: string) => invoke<void>('plugin_uninstall', { pluginId }),
   rollback: (pluginId: string) => invoke<PluginInfo>('plugin_rollback', { pluginId }),
-  catalog: () => invoke<StoreEntry[]>('plugin_store_catalog'),
-  installOfficial: (pluginId: string) =>
-    invoke<PluginInfo>('plugin_store_install', { pluginId }),
+  catalog: () => invoke<StoreCatalog>('plugin_store_catalog'),
+  installOfficial: (zipPath: string) =>
+    invoke<PluginInfo>('plugin_store_install', { zipPath }),
   openStore: () => invoke<void>('open_plugins_window'),
 }

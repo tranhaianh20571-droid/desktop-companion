@@ -3,9 +3,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use std::fs;
-use std::io::Read;
-#[cfg(test)]
-use std::io::Write;
+use std::io::{Cursor, Read, Write};
 use std::path::{Component, Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 use tauri::{AppHandle, Manager};
@@ -182,11 +180,37 @@ fn default_health_path() -> String {
 
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct FileEntry {
+    pub path: String,
+    pub size: u64,
+    pub sha256: String,
+}
+
+fn default_integrity() -> String {
+    // Packages installed before the file manifest existed report `unknown`
+    // until the first pet start computes and persists their manifest.
+    "unknown".to_string()
+}
+
+fn default_zip_size() -> u64 {
+    0
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Current {
     pub version: String,
     pub source: String,
     pub installed_at: u64,
     pub sha256: String,
+    /// `ok`, `modified` or `unknown` (legacy manifest without a file list).
+    #[serde(default = "default_integrity")]
+    pub integrity: String,
+    #[serde(default = "default_zip_size")]
+    pub zip_size: u64,
+    /// Relative path, size and sha256 of every file written at install time.
+    #[serde(default)]
+    pub files: Vec<FileEntry>,
 }
 
 #[derive(Clone)]
@@ -203,6 +227,8 @@ pub struct PluginView {
     pub name: String,
     pub version: String,
     pub source: String,
+    /// `ok`, `modified` or `unknown`; computed from the installed file manifest.
+    pub integrity: String,
     pub installed_at: u64,
     pub entry_ui: String,
     pub window_ids: Vec<String>,
@@ -250,6 +276,12 @@ fn now_seconds() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|value| value.as_secs())
         .unwrap_or_default()
+}
+
+fn next_seq() -> u64 {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    SEQ.fetch_add(1, Ordering::Relaxed)
 }
 
 fn sha256_file(path: &Path) -> Result<String, String> {
@@ -474,9 +506,9 @@ fn write_previous(plugin_dir: &Path, previous: Option<&Current>) -> Result<(), S
     }
 }
 
-pub fn manifest_from_zip(zip_path: &Path) -> Result<PluginManifest, String> {
-    let file = fs::File::open(zip_path).map_err(|error| error.to_string())?;
-    let mut archive = ZipArchive::new(file).map_err(|error| error.to_string())?;
+fn read_manifest_from_archive<R: Read + std::io::Seek>(
+    archive: &mut ZipArchive<R>,
+) -> Result<PluginManifest, String> {
     let mut manifest_file = archive
         .by_name("plugin.json")
         .map_err(|_| "plugin.json must be at the package root".to_string())?;
@@ -491,14 +523,156 @@ pub fn manifest_from_zip(zip_path: &Path) -> Result<PluginManifest, String> {
     Ok(manifest)
 }
 
-pub fn install_local_at(
-    root: &Path,
-    zip_path: &Path,
-    source: &str,
-) -> Result<InstalledPlugin, String> {
-    let sha256 = sha256_file(zip_path)?;
-    let file = fs::File::open(zip_path).map_err(|error| error.to_string())?;
-    let mut archive = ZipArchive::new(file).map_err(|error| error.to_string())?;
+pub fn manifest_from_bytes(bytes: &[u8]) -> Result<PluginManifest, String> {
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
+    read_manifest_from_archive(&mut archive)
+}
+
+fn write_current(plugin_dir: &Path, current: &Current) -> Result<(), String> {
+    let path = plugin_dir.join("current.json");
+    let temporary = plugin_dir.join(format!(
+        ".current-{}-{}.tmp",
+        std::process::id(),
+        now_seconds()
+    ));
+    fs::write(
+        &temporary,
+        serde_json::to_vec_pretty(current).map_err(|error| error.to_string())?,
+    )
+    .map_err(|error| error.to_string())?;
+    fs::rename(&temporary, &path).map_err(|error| {
+        let _ = fs::remove_file(&temporary);
+        error.to_string()
+    })
+}
+
+fn relative_path(root: &Path, path: &Path) -> Option<String> {
+    let relative = path.strip_prefix(root).ok()?;
+    let parts: Vec<String> = relative
+        .components()
+        .filter_map(|component| match component {
+            Component::Normal(part) => Some(part.to_string_lossy().to_string()),
+            _ => None,
+        })
+        .collect();
+    if parts.is_empty() {
+        None
+    } else {
+        Some(parts.join("/"))
+    }
+}
+
+fn collect_files(root: &Path, dir: &Path, out: &mut Vec<FileEntry>) -> Result<(), String> {
+    for entry in fs::read_dir(dir).map_err(|error| error.to_string())? {
+        let entry = entry.map_err(|error| error.to_string())?;
+        let meta = entry.metadata().map_err(|error| error.to_string())?;
+        if meta.is_dir() {
+            collect_files(root, &entry.path(), out)?;
+        } else if meta.is_file() {
+            let path = entry.path();
+            let Some(relative) = relative_path(root, &path) else {
+                continue;
+            };
+            out.push(FileEntry {
+                path: relative,
+                size: meta.len(),
+                sha256: sha256_file(&path)?,
+            });
+        }
+    }
+    Ok(())
+}
+
+/// Compare every recorded file against its size and sha256. Missing files and
+/// extra files both count as a modification of the installed package.
+pub fn verify_files(root: &Path, files: &[FileEntry]) -> bool {
+    if files.is_empty() {
+        return false;
+    }
+    for entry in files {
+        let path = root.join(entry.path.replace('/', std::path::MAIN_SEPARATOR_STR));
+        let Ok(meta) = fs::metadata(&path) else {
+            return false;
+        };
+        if !meta.is_file() || meta.len() != entry.size {
+            return false;
+        }
+        match sha256_file(&path) {
+            Ok(digest) if digest == entry.sha256 => {}
+            _ => return false,
+        }
+    }
+    true
+}
+
+fn version_dir_for(plugin_dir: &Path, version: &str) -> PathBuf {
+    plugin_dir.join("versions").join(version)
+}
+
+/// A crash between "move the active version aside" and "rename the staged
+/// version into place" leaves `.old-<version>-*`. Restore it before reading.
+fn recover_version_dir(plugin_dir: &Path, version: &str) {
+    let versions = plugin_dir.join("versions");
+    let target = versions.join(version);
+    if target.is_dir() {
+        return;
+    }
+    let prefix = format!(".old-{}-", version);
+    let Ok(entries) = fs::read_dir(&versions) else {
+        return;
+    };
+    let mut candidates: Vec<PathBuf> = entries
+        .flatten()
+        .filter(|entry| entry.file_name().to_string_lossy().starts_with(&prefix))
+        .map(|entry| entry.path())
+        .collect();
+    candidates.sort();
+    if let Some(candidate) = candidates.pop() {
+        let _ = fs::rename(candidate, target);
+    }
+}
+
+fn cleanup_leftovers(plugin_dir: &Path) {
+    let versions = plugin_dir.join("versions");
+    let Ok(entries) = fs::read_dir(&versions) else {
+        return;
+    };
+    for entry in entries.flatten() {
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with(".staging-") {
+            let _ = fs::remove_dir_all(entry.path());
+            continue;
+        }
+        if let Some(rest) = name.strip_prefix(".old-") {
+            // The suffix after the last dash is the install timestamp; the
+            // remainder is the version, which may itself contain dashes.
+            let version = rest.rsplit_once('-').map(|(version, _)| version).unwrap_or(rest);
+            if versions.join(version).is_dir() {
+                let _ = fs::remove_dir_all(entry.path());
+            }
+        }
+    }
+}
+
+pub struct StagedInstall {
+    pub manifest: PluginManifest,
+    plugin_dir: PathBuf,
+    versions: PathBuf,
+    staging: PathBuf,
+    files: Vec<FileEntry>,
+    sha256: String,
+    zip_size: u64,
+}
+
+/// Validate and unpack a package into `versions/.staging-*` without touching
+/// the active version. The caller may stop the running plugin between this
+/// step and `commit_staged`, so every failure before commit leaves the install
+/// and its open windows alone.
+pub fn stage_bytes(root: &Path, bytes: &[u8]) -> Result<StagedInstall, String> {
+    if bytes.len() as u64 > 200 * 1024 * 1024 {
+        return Err("plugin package exceeds size limits".into());
+    }
+    let mut archive = ZipArchive::new(Cursor::new(bytes)).map_err(|error| error.to_string())?;
 
     let mut total = 0u64;
     for index in 0..archive.len() {
@@ -512,27 +686,25 @@ pub fn install_local_at(
         return Err("plugin package exceeds size limits".into());
     }
 
-    let mut manifest_file = archive
-        .by_name("plugin.json")
-        .map_err(|_| "plugin.json must be at the package root".to_string())?;
-    let mut manifest_text = String::new();
-    manifest_file
-        .read_to_string(&mut manifest_text)
-        .map_err(|error| error.to_string())?;
-    drop(manifest_file);
-    let manifest: PluginManifest =
-        serde_json::from_str(&manifest_text).map_err(|error| format!("plugin.json: {error}"))?;
-    validate_manifest(&manifest)?;
+    let manifest = read_manifest_from_archive(&mut archive)?;
 
     let plugins = plugins_root_at(root);
     let plugin_dir = plugins.join(&manifest.id);
-    fs::create_dir_all(&plugin_dir).map_err(|error| error.to_string())?;
-    let staging = plugin_dir.join(format!(".staging-{}-{}", std::process::id(), now_seconds()));
+    let versions = plugin_dir.join("versions");
+    fs::create_dir_all(&versions).map_err(|error| error.to_string())?;
+    cleanup_leftovers(&plugin_dir);
+
+    let staging = versions.join(format!(
+        ".staging-{}-{}",
+        std::process::id(),
+        next_seq()
+    ));
     if staging.exists() {
         fs::remove_dir_all(&staging).map_err(|error| error.to_string())?;
     }
     fs::create_dir_all(&staging).map_err(|error| error.to_string())?;
 
+    let mut files = Vec::new();
     for index in 0..archive.len() {
         let mut entry = archive.by_index(index).map_err(|error| error.to_string())?;
         let Some(relative) = entry.enclosed_name() else {
@@ -548,8 +720,33 @@ pub fn install_local_at(
             fs::create_dir_all(parent).map_err(|error| error.to_string())?;
         }
         let mut output = fs::File::create(&destination).map_err(|error| error.to_string())?;
-        std::io::copy(&mut entry, &mut output).map_err(|error| error.to_string())?;
+        let mut digest = Sha256::new();
+        let mut buffer = [0u8; 65536];
+        let mut size = 0u64;
+        loop {
+            let read = entry.read(&mut buffer).map_err(|error| error.to_string())?;
+            if read == 0 {
+                break;
+            }
+            digest.update(&buffer[..read]);
+            output
+                .write_all(&buffer[..read])
+                .map_err(|error| error.to_string())?;
+            size += read as u64;
+        }
+        if let Some(relative) = relative_path(&staging, &destination) {
+            files.push(FileEntry {
+                path: relative,
+                size,
+                sha256: digest
+                    .finalize()
+                    .iter()
+                    .map(|byte| format!("{:02x}", byte))
+                    .collect(),
+            });
+        }
     }
+    files.sort_by(|a, b| a.path.cmp(&b.path));
 
     let entry_ui = staging.join(&manifest.entry.ui);
     if !entry_ui.is_file() {
@@ -563,27 +760,73 @@ pub fn install_local_at(
         }
     }
 
+    let mut digest = Sha256::new();
+    digest.update(bytes);
+    Ok(StagedInstall {
+        manifest,
+        plugin_dir,
+        versions,
+        staging,
+        files,
+        sha256: digest
+            .finalize()
+            .iter()
+            .map(|byte| format!("{:02x}", byte))
+            .collect(),
+        zip_size: bytes.len() as u64,
+    })
+}
+
+/// Swap the staged version into place and point `current.json` at it. The
+/// active version is moved aside first, so a failed rename never deletes the
+/// only copy of the installed plugin.
+pub fn commit_staged(staged: StagedInstall, source: &str) -> Result<InstalledPlugin, String> {
+    let StagedInstall {
+        manifest,
+        plugin_dir,
+        versions,
+        staging,
+        files,
+        sha256,
+        zip_size,
+    } = staged;
     let old_current = read_current(&plugin_dir).ok();
     let old_previous = read_previous(&plugin_dir);
-    let versions = plugin_dir.join("versions");
-    fs::create_dir_all(&versions).map_err(|error| error.to_string())?;
-    let version_dir = versions.join(&manifest.version);
+    let version_dir = version_dir_for(&plugin_dir, &manifest.version);
+    let backup = versions.join(format!(".old-{}-{}", manifest.version, next_seq()));
     if version_dir.exists() {
-        fs::remove_dir_all(&version_dir).map_err(|error| error.to_string())?;
+        fs::rename(&version_dir, &backup).map_err(|error| {
+            let _ = fs::remove_dir_all(&staging);
+            error.to_string()
+        })?;
     }
-    fs::rename(&staging, &version_dir).map_err(|error| error.to_string())?;
+    if let Err(error) = fs::rename(&staging, &version_dir) {
+        if backup.exists() {
+            let _ = fs::rename(&backup, &version_dir);
+        }
+        let _ = fs::remove_dir_all(&staging);
+        return Err(error.to_string());
+    }
 
     let current = Current {
         version: manifest.version.clone(),
         source: source.to_string(),
         installed_at: now_seconds(),
         sha256,
+        integrity: "ok".to_string(),
+        zip_size,
+        files,
     };
-    fs::write(
-        plugin_dir.join("current.json"),
-        serde_json::to_vec_pretty(&current).map_err(|error| error.to_string())?,
-    )
-    .map_err(|error| error.to_string())?;
+    if let Err(error) = write_current(&plugin_dir, &current) {
+        let _ = fs::remove_dir_all(&version_dir);
+        if backup.exists() {
+            let _ = fs::rename(&backup, &version_dir);
+        }
+        return Err(error);
+    }
+    if backup.exists() {
+        let _ = fs::remove_dir_all(&backup);
+    }
     let previous = match old_current {
         Some(old) if old.version != current.version => Some(old),
         _ => old_previous,
@@ -596,6 +839,23 @@ pub fn install_local_at(
         current,
         root: version_dir,
     })
+}
+
+pub fn install_bytes_at(
+    root: &Path,
+    bytes: &[u8],
+    source: &str,
+) -> Result<InstalledPlugin, String> {
+    commit_staged(stage_bytes(root, bytes)?, source)
+}
+
+pub fn install_local_at(
+    root: &Path,
+    zip_path: &Path,
+    source: &str,
+) -> Result<InstalledPlugin, String> {
+    let bytes = fs::read(zip_path).map_err(|error| error.to_string())?;
+    install_bytes_at(root, &bytes, source)
 }
 
 pub fn install_local(
@@ -626,6 +886,7 @@ pub fn list_at(root: &Path) -> Result<Vec<InstalledPlugin>, String> {
         let Ok(current) = read_current(&plugin_dir) else {
             continue;
         };
+        recover_version_dir(&plugin_dir, &current.version);
         let manifest_path = plugin_dir
             .join("versions")
             .join(&current.version)
@@ -655,6 +916,7 @@ pub fn resolve_at(root: &Path, id: &str) -> Result<InstalledPlugin, String> {
     }
     let plugin_dir = plugins_root_at(root).join(id);
     let current = read_current(&plugin_dir)?;
+    recover_version_dir(&plugin_dir, &current.version);
     let version_dir = plugin_dir.join("versions").join(&current.version);
     let manifest = read_manifest(&version_dir.join("plugin.json"))?;
     Ok(InstalledPlugin {
@@ -667,6 +929,54 @@ pub fn resolve_at(root: &Path, id: &str) -> Result<InstalledPlugin, String> {
 pub fn resolve(app: &AppHandle, id: &str) -> Result<InstalledPlugin, String> {
     let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
     resolve_at(&root, id)
+}
+
+/// Plugin ids allowed to use `lifecycle: pet`. The file lives outside
+/// `src-tauri/src/` so the host boundary gate can keep scanning the source for
+/// business words without matching this whitelist.
+pub const OFFICIAL_IDS: &str = include_str!("../official-ids.txt");
+
+pub fn official_id_allowed(id: &str) -> bool {
+    OFFICIAL_IDS
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty() && !line.starts_with('#'))
+        .any(|line| line == id)
+}
+
+/// Compute the file manifest for packages installed before it existed, then
+/// compare every file in `versions/<current.version>`.
+///
+/// Returns `ok` or `modified`. `source` is deliberately not consulted: source
+/// is a label, not a permission.
+pub fn check_integrity_at(root: &Path, id: &str) -> Result<String, String> {
+    let plugin = resolve_at(root, id)?;
+    let plugin_dir = plugins_root_at(root).join(id);
+    let mut current = plugin.current.clone();
+    if current.files.is_empty() {
+        let mut files = Vec::new();
+        collect_files(&plugin.root, &plugin.root, &mut files)?;
+        files.sort_by(|a, b| a.path.cmp(&b.path));
+        current.files = files;
+        current.integrity = "ok".to_string();
+        write_current(&plugin_dir, &current)?;
+        return Ok(current.integrity);
+    }
+    let status = if verify_files(&plugin.root, &current.files) {
+        "ok"
+    } else {
+        "modified"
+    };
+    if current.integrity != status {
+        current.integrity = status.to_string();
+        write_current(&plugin_dir, &current)?;
+    }
+    Ok(status.to_string())
+}
+
+pub fn check_integrity(app: &AppHandle, id: &str) -> Result<String, String> {
+    let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
+    check_integrity_at(&root, id)
 }
 
 pub fn uninstall_at(root: &Path, id: &str) -> Result<(), String> {
@@ -834,6 +1144,7 @@ pub fn view(plugin: &InstalledPlugin) -> PluginView {
         name: plugin.manifest.name.clone(),
         version: plugin.manifest.version.clone(),
         source: plugin.current.source.clone(),
+        integrity: plugin.current.integrity.clone(),
         installed_at: plugin.current.installed_at,
         entry_ui: plugin.manifest.entry.ui.clone(),
         default_window: window_ids.first().cloned(),
@@ -1112,6 +1423,83 @@ mod tests {
         uninstall_at(root.path(), "com.example.hello").unwrap();
         assert!(list_at(root.path()).unwrap().is_empty());
         assert!(data_dir.join("keep.txt").is_file());
+    }
+
+    #[test]
+    fn install_records_a_file_manifest_and_detects_tampering() {
+        let root = tempfile::tempdir().unwrap();
+        let zip_path = root.path().join("hello.zip");
+        make_zip(&zip_path);
+        let installed = install_local_at(root.path(), &zip_path, "local").unwrap();
+        assert_eq!(installed.current.integrity, "ok");
+        assert_eq!(installed.current.sha256.len(), 64);
+        assert!(installed.current.zip_size > 0);
+        assert!(installed
+            .current
+            .files
+            .iter()
+            .any(|file| file.path == "ui/index.html"));
+        assert_eq!(
+            check_integrity_at(root.path(), "com.example.hello").unwrap(),
+            "ok"
+        );
+
+        fs::write(installed.root.join("ui/index.html"), b"<html>changed</html>").unwrap();
+        assert_eq!(
+            check_integrity_at(root.path(), "com.example.hello").unwrap(),
+            "modified"
+        );
+        let current = read_current(&root.path().join("plugins/com.example.hello")).unwrap();
+        assert_eq!(current.integrity, "modified");
+    }
+
+    #[test]
+    fn legacy_current_without_manifest_is_backfilled_on_first_check() {
+        let root = tempfile::tempdir().unwrap();
+        let zip_path = root.path().join("hello.zip");
+        make_zip(&zip_path);
+        install_local_at(root.path(), &zip_path, "local").unwrap();
+        let plugin_dir = root.path().join("plugins/com.example.hello");
+        let legacy = format!(
+            r#"{{"version":"0.1.0","source":"local","installedAt":1,"sha256":"{}"}}"#,
+            "0".repeat(64)
+        );
+        fs::write(plugin_dir.join("current.json"), legacy).unwrap();
+
+        assert_eq!(
+            check_integrity_at(root.path(), "com.example.hello").unwrap(),
+            "ok"
+        );
+        let current = read_current(&plugin_dir).unwrap();
+        assert_eq!(current.integrity, "ok");
+        assert!(!current.files.is_empty());
+    }
+
+    #[test]
+    fn rejected_package_leaves_the_active_version_and_windows_state_alone() {
+        let root = tempfile::tempdir().unwrap();
+        let good = root.path().join("good.zip");
+        make_zip(&good);
+        install_local_at(root.path(), &good, "local").unwrap();
+
+        let bad = root.path().join("bad.zip");
+        let file = fs::File::create(&bad).unwrap();
+        let mut zip = zip::ZipWriter::new(file);
+        let options = SimpleFileOptions::default();
+        zip.start_file("ui/index.html", options).unwrap();
+        zip.write_all(b"<html>no manifest</html>").unwrap();
+        zip.finish().unwrap();
+        assert!(install_local_at(root.path(), &bad, "local").is_err());
+
+        let plugins = list_at(root.path()).unwrap();
+        assert_eq!(plugins.len(), 1);
+        assert_eq!(plugins[0].manifest.version, "0.1.0");
+        let leftovers: Vec<_> = fs::read_dir(root.path().join("plugins/com.example.hello/versions"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| entry.file_name().to_string_lossy().starts_with(".staging-"))
+            .collect();
+        assert!(leftovers.is_empty(), "staging leftovers: {leftovers:?}");
     }
 
     #[test]

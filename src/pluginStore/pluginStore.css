@@ -229,6 +229,7 @@ body {
 
 .ps-error { border: 1px solid #f0c0b4; background: var(--ps-coral-wash); color: var(--ps-coral); }
 .ps-notice { border: 1px solid #b9dfcc; background: var(--ps-green-wash); color: var(--ps-green); }
+.ps-notice--warn { border-color: #ecd2a8; background: #fdf3e3; color: #8a5a12; }
 
 .ps-grid {
   display: grid;

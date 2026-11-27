@@ -292,14 +292,38 @@ pub fn ensure(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
     if !should_start {
         return Ok(());
     }
-    {
-        let state = app.state::<SidecarState>();
-        if let Ok(mut starting) = state.1.lock() {
-            starting.insert(spec.plugin_id.clone());
-        };
+    let state = app.state::<SidecarState>();
+    // Single-flight: only one caller starts this plugin's sidecar. Concurrent
+    // opens, retries and restarts wait for that starter instead of spawning
+    // additional processes with their own ports.
+    let leader = state
+        .1
+        .lock()
+        .map_err(|_| "sidecar state poisoned")?
+        .insert(spec.plugin_id.clone());
+    if !leader {
+        for _ in 0..120 {
+            {
+                let mut map = state.0.lock().map_err(|_| "sidecar state poisoned")?;
+                if let Some(sidecar) = map.get_mut(&spec.plugin_id) {
+                    if matches!(sidecar.child.try_wait(), Ok(None)) {
+                        return Ok(());
+                    }
+                }
+            }
+            let still_starting = state
+                .1
+                .lock()
+                .map(|set| set.contains(&spec.plugin_id))
+                .unwrap_or(false);
+            if !still_starting {
+                break;
+            }
+            thread::sleep(Duration::from_millis(50));
+        }
+        return Ok(());
     }
     let result = start(app, spec);
-    let state = app.state::<SidecarState>();
     if let Ok(mut starting) = state.1.lock() {
         starting.remove(&spec.plugin_id);
     };

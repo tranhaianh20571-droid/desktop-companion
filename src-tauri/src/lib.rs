@@ -11,6 +11,7 @@ mod noticehub;
 mod plugin_host;
 mod plugin_registry;
 mod plugin_sidecar;
+mod plugin_signature;
 mod plugin_store;
 #[cfg(windows)]
 mod raster_probe;

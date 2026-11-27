@@ -214,9 +214,11 @@ pub fn sidecar_persistent(app: &AppHandle, plugin_id: &str) -> bool {
     plugin_registry::resolve(app, plugin_id)
         .ok()
         .map(|plugin| {
-            // Unverified local packages may not auto-start at pet launch; only
-            // the curated official package gets the persistent lifecycle.
-            plugin.current.source == "official"
+            // Persistent lifecycle is a permission granted by the compile-time
+            // id list plus a clean file manifest. `source: official` alone is
+            // only a label and must not grant auto-start.
+            plugin_registry::official_id_allowed(&plugin.manifest.id)
+                && plugin.current.integrity == "ok"
                 && plugin
                     .manifest
                     .sidecar
@@ -234,7 +236,7 @@ pub fn start_persistent_sidecars(app: &AppHandle) {
         return;
     };
     for plugin in plugins {
-        let persistent = plugin.current.source == "official"
+        let persistent = plugin_registry::official_id_allowed(&plugin.manifest.id)
             && plugin
                 .manifest
                 .sidecar
@@ -243,6 +245,26 @@ pub fn start_persistent_sidecars(app: &AppHandle) {
                 .unwrap_or(false);
         if !persistent {
             continue;
+        }
+        match plugin_registry::check_integrity(app, &plugin.manifest.id) {
+            Ok(status) if status == "ok" => {}
+            Ok(status) => {
+                let _ = fs::write(
+                    report_path("sidecar-autostart-error.log"),
+                    format!(
+                        "{}: integrity {status}; persistent sidecar not started",
+                        plugin.manifest.id
+                    ),
+                );
+                continue;
+            }
+            Err(error) => {
+                let _ = fs::write(
+                    report_path("sidecar-autostart-error.log"),
+                    format!("{}: integrity check failed: {error}", plugin.manifest.id),
+                );
+                continue;
+            }
         }
         if let Ok(Some(spec)) = sidecar_spec(app, &plugin) {
             if let Err(error) = plugin_sidecar::ensure(app, &spec) {
@@ -659,9 +681,15 @@ pub async fn plugin_open_window(
 #[tauri::command]
 pub fn plugin_install_local(app: AppHandle, zip_path: String) -> Result<PluginView, String> {
     let path = Path::new(&zip_path);
-    let manifest = plugin_registry::manifest_from_zip(path)?;
-    prepare_replacement(&app, &manifest.id);
-    let plugin = plugin_registry::install_local(&app, path, "local")?;
+    let bytes = fs::read(path).map_err(|error| error.to_string())?;
+    let root = app
+        .path()
+        .app_data_dir()
+        .map_err(|error| error.to_string())?;
+    // Validate and unpack before stopping anything that is already running.
+    let staged = plugin_registry::stage_bytes(&root, &bytes)?;
+    prepare_replacement(&app, &staged.manifest.id);
+    let plugin = plugin_registry::commit_staged(staged, "local")?;
     start_persistent_sidecars(&app);
     Ok(plugin_registry::view(&plugin))
 }

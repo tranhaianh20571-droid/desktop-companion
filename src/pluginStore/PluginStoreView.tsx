@@ -1,6 +1,6 @@
 import { useCallback, useEffect, useState } from 'react'
 import { SeaAmbient } from '@/components/SeaAmbient'
-import { pluginApi, type PluginInfo, type StoreEntry } from '@/shell/pluginApi'
+import { pluginApi, type PluginInfo, type StoreCatalog, type StoreEntry } from '@/shell/pluginApi'
 import './pluginStore.css'
 
 type Tab = 'installed' | 'store'
@@ -15,10 +15,16 @@ function sourceTone(plugin: PluginInfo): string {
   return plugin.source === 'official' ? 'ok' : 'warn'
 }
 
+function sizeLabel(bytes: number): string {
+  if (bytes >= 1024 * 1024) return `${(bytes / (1024 * 1024)).toFixed(1)} MiB`
+  return `${Math.max(1, Math.round(bytes / 1024))} KiB`
+}
+
 export function PluginStoreView() {
   const [tab, setTab] = useState<Tab>('installed')
   const [installed, setInstalled] = useState<PluginInfo[]>([])
-  const [catalog, setCatalog] = useState<StoreEntry[]>([])
+  const [catalog, setCatalog] = useState<StoreCatalog>({ problems: [], entries: [] })
+  const [catalogWarning, setCatalogWarning] = useState('')
   const [loading, setLoading] = useState(true)
   const [busy, setBusy] = useState('')
   const [error, setError] = useState('')
@@ -28,18 +34,21 @@ export function PluginStoreView() {
 
   const refresh = useCallback(async () => {
     setError('')
-    try {
-      const [nextInstalled, nextCatalog] = await Promise.all([
-        pluginApi.list(),
-        pluginApi.catalog(),
-      ])
-      setInstalled(nextInstalled)
-      setCatalog(nextCatalog)
-    } catch (reason) {
-      setError(`读取插件失败：${String(reason)}`)
-    } finally {
-      setLoading(false)
+    setCatalogWarning('')
+    const [installedResult, catalogResult] = await Promise.allSettled([
+      pluginApi.list(),
+      pluginApi.catalog(),
+    ])
+    if (installedResult.status === 'fulfilled') setInstalled(installedResult.value)
+    else setError(`读取已安装插件失败：${String(installedResult.reason)}`)
+    if (catalogResult.status === 'fulfilled') {
+      setCatalog(catalogResult.value)
+      if (catalogResult.value.error) setCatalogWarning(catalogResult.value.error)
+    } else {
+      setCatalog({ problems: [], entries: [] })
+      setCatalogWarning(`读取插件商店失败：${String(catalogResult.reason)}`)
     }
+    setLoading(false)
   }, [])
 
   useEffect(() => { void refresh() }, [refresh])
@@ -68,12 +77,19 @@ export function PluginStoreView() {
   }
 
   const installOfficial = async (entry: StoreEntry) => {
+    const key = `install:${entry.id}:${entry.version}`
+    if (confirming !== key) {
+      setConfirming(key)
+      window.setTimeout(() => setConfirming((current) => (current === key ? '' : current)), 4000)
+      return
+    }
+    setConfirming('')
     setBusy(`install:${entry.id}`)
     setError('')
     try {
-      await pluginApi.installOfficial(entry.id)
+      await pluginApi.installOfficial(entry.zipPath)
       await refresh()
-      flash(`${entry.name} 已安装。`)
+      flash(`${entry.name} 已安装 v${entry.version}。`)
       setTab('installed')
     } catch (reason) {
       setError(`安装失败：${String(reason)}`)
@@ -170,11 +186,13 @@ export function PluginStoreView() {
         </button>
         <button type="button" className={tab === 'store' ? 'active' : ''} role="tab"
           aria-selected={tab === 'store'} onClick={() => setTab('store')}>
-          插件商店 <span>{catalog.length}</span>
+          插件商店 <span>{catalog.entries.length}</span>
         </button>
       </nav>
 
       {error && <p className="ps-error" role="alert">{error}</p>}
+      {catalogWarning && <p className="ps-notice ps-notice--warn" role="status">插件目录：{catalogWarning}</p>}
+      {catalog.problems.map((problem) => <p className="ps-notice ps-notice--warn" role="status" key={problem}>跳过 {problem}</p>)}
       {notice && <p className="ps-notice" role="status">{notice}</p>}
 
       <main className="ps-main">
@@ -185,7 +203,7 @@ export function PluginStoreView() {
             <div className="ps-empty">
               <span className="ps-empty-mark" aria-hidden="true">＋</span>
               <h2>还没有安装插件</h2>
-              <p>去插件商店安装「待办」，或者从本地 zip 安装自己信任的插件。</p>
+              <p>去插件商店安装可用插件，或者从本地 zip 安装自己信任的插件。</p>
               <button type="button" className="ps-primary" onClick={() => setTab('store')}>打开插件商店</button>
             </div>
           ) : (
@@ -203,6 +221,7 @@ export function PluginStoreView() {
                     <span className="ps-tag">v{plugin.version}</span>
                     {plugin.hasSidecar && <span className="ps-tag sidecar">含本机程序</span>}
                     <span className="ps-tag">{plugin.windowIds.length} 个窗口</span>
+                    {plugin.integrity === 'modified' && <span className="ps-tag sidecar">文件已修改，需重装</span>}
                   </div>
                   <div className="ps-actions">
                     <button type="button" className="ps-primary" disabled={!!busy}
@@ -236,54 +255,80 @@ export function PluginStoreView() {
 
         {!loading && tab === 'store' && (
           <>
-            <div className="ps-grid">
-              {catalog.map((entry) => {
-                const current = installedById.get(entry.id)
-                return (
-                  <article className="ps-card ps-card--store" key={entry.id}>
-                    <div className="ps-card-head">
-                      <div>
-                        <h2>{entry.name}</h2>
-                        <p className="ps-id">{entry.id}</p>
+            {catalog.entries.length === 0 ? (
+              <div className="ps-empty">
+                <span className="ps-empty-mark" aria-hidden="true">＋</span>
+                <h2>没有可安装的插件</h2>
+                <p>
+                  {catalog.error
+                    ? '官方目录不可用；仍可在下方从本地 zip 安装。'
+                    : '把插件 zip 与同名 .sig 放进官方目录后刷新。'}
+                </p>
+              </div>
+            ) : (
+              <div className="ps-grid">
+                {catalog.entries.map((entry) => {
+                  const current = installedById.get(entry.id)
+                  const confirmKey = `install:${entry.id}:${entry.version}`
+                  const pending = busy === `install:${entry.id}`
+                  return (
+                    <article className="ps-card ps-card--store" key={entry.zipPath}>
+                      <div className="ps-card-head">
+                        <div>
+                          <h2>{entry.name}</h2>
+                          <p className="ps-id">{entry.id}</p>
+                        </div>
+                        <span className={`ps-badge ${entry.verified ? 'ok' : 'warn'}`}>
+                          {entry.verified ? '签名已验证' : '未验证'}
+                        </span>
                       </div>
-                      <span className="ps-badge ok">官方收录</span>
-                    </div>
-                    <p className="ps-summary">{entry.summary}</p>
-                    <div className="ps-meta">
-                      <span className="ps-tag">v{entry.version}</span>
-                      <span className="ps-tag">官方收录 ≠ 安全审计</span>
-                    </div>
-                    <ul className="ps-perms">
-                      {entry.permissions.map((permission) => <li key={permission}>{permission}</li>)}
-                    </ul>
-                    <div className="ps-actions">
-                      {current ? (
-                        current.version === entry.version ? (
+                      <div className="ps-meta">
+                        <span className="ps-tag">v{entry.version}</span>
+                        <span className="ps-tag">{sizeLabel(entry.sizeBytes)}</span>
+                        <span className="ps-tag">sha256 {entry.sha256.slice(0, 12)}</span>
+                        {entry.hasSidecar && <span className="ps-tag sidecar">含本机程序</span>}
+                      </div>
+                      {entry.permissions.length > 0 && (
+                        <ul className="ps-perms">
+                          {entry.permissions.map((permission) => <li key={permission}>{permission}</li>)}
+                        </ul>
+                      )}
+                      <div className="ps-actions">
+                        {entry.action === 'same' && current && entry.verified ? (
                           <>
                             <span className="ps-installed">已安装 v{current.version}</span>
                             <button type="button" className="ps-primary" disabled={!!busy}
                               onClick={() => { void openPlugin(current) }}>打开</button>
                           </>
+                        ) : entry.action === 'downgrade' ? (
+                          <span className="ps-installed">{entry.reason ?? '已安装更高版本'}</span>
                         ) : (
-                          <>
-                            <span className="ps-installed">当前 v{current.version}</span>
-                            <button type="button" className="ps-primary" disabled={!!busy}
-                              onClick={() => { void installOfficial(entry) }}>
-                              {busy === `install:${entry.id}` ? '更新中…' : `更新到 v${entry.version}`}
-                            </button>
-                          </>
-                        )
-                      ) : (
-                        <button type="button" className="ps-primary" disabled={!!busy}
-                          onClick={() => { void installOfficial(entry) }}>
-                          {busy === `install:${entry.id}` ? '安装中…' : '安装'}
-                        </button>
-                      )}
-                    </div>
-                  </article>
-                )
-              })}
-            </div>
+                          <button type="button" className="ps-primary"
+                            disabled={!!busy || !entry.installable}
+                            title={entry.installable ? undefined : entry.reason ?? '这个包不可安装'}
+                            onClick={() => { void installOfficial(entry) }}>
+                            {pending
+                              ? '安装中…'
+                              : !entry.verified
+                                ? '签名未通过，不能安装'
+                                : !entry.compatible
+                                  ? '与当前桌宠不兼容'
+                                  : confirming === confirmKey
+                                    ? `确认${entry.action === 'update' ? '更新' : entry.action === 'repair' ? '重装' : '安装'}并读取包内清单`
+                                    : entry.action === 'update'
+                                      ? `更新到 v${entry.version}`
+                                      : entry.action === 'repair'
+                                        ? '修复安装'
+                                        : '安装'}
+                          </button>
+                        )}
+                      </div>
+                      {entry.reason && entry.action !== 'downgrade' && <p className="ps-footnote">{entry.reason}</p>}
+                    </article>
+                  )
+                })}
+              </div>
+            )}
 
             <section className="ps-local" aria-labelledby="ps-local-title">
               <div>

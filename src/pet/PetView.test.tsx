@@ -23,7 +23,7 @@ vi.mock('@/shell/ipc', () => ({
 }))
 const TODO_ICON = 'data:image/png;base64,dG9kbw=='
 const todoPlugin = {
-  id: 'com.desktopcompanion.todo', name: '待办', version: '0.4.0', source: 'official',
+  id: 'com.desktopcompanion.todo', name: '待办', version: '0.4.0', source: 'official', integrity: 'ok',
   installedAt: 0, entryUi: 'ui/index.html', windowIds: ['popup', 'management'],
   hasSidecar: true, menuLabel: '待办', menuOrder: 10, menuIcon: TODO_ICON, defaultWindow: 'popup', compatible: true,
   settingsEntries: [{ id: 'com.desktopcompanion.todo#management', label: '待办管理', icon: TODO_ICON, window: 'management', order: 100 }],
