@@ -1,5 +1,7 @@
 # 桌宠插件化与官方插件商店
 
+> 决策记录，字段与行为以 [`docs/plugins/`](../plugins/README.md) 和源码为准。2026-11-27 起复盘已从宿主删除，改为 `official/` 里的签名插件；本文中“v1.1 宿主内复盘”等表述均为历史决策。
+
 * **Author:** tranhaianh20571-droid
 * **Status:** Draft
 * **Date:** 2026-11-20
