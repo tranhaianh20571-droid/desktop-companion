@@ -3,8 +3,11 @@
 // 业务判断（插件、看板、台词）不在这一层。
 
 mod commands;
+mod edge_regions;
+mod edge_window;
 mod noticehub;
 mod plugin_host;
+mod plugin_menu;
 mod plugin_registry;
 mod plugin_sidecar;
 mod plugin_signature;
@@ -35,7 +38,9 @@ pub fn run() {
         })
         .manage(commands::ClickThrough::default())
         .manage(surface::PetSurfaceState::default())
+        .manage(edge_window::EdgeWindows::default())
         .manage(plugin_host::PluginState::default())
+        .manage(plugin_menu::MenuVisibilityState::default())
         .manage(plugin_sidecar::SidecarState::default())
         .setup(|app| {
             window::init_tray(app.handle())?;
@@ -65,7 +70,7 @@ pub fn run() {
                 }
             }
             plugin_host::open_hello_if_requested(app.handle());
-            plugin_host::start_persistent_sidecars(app.handle());
+            plugin_host::start_with_pet(app.handle());
             plugin_host::open_todo_if_requested(app.handle());
             plugin_host::open_todo_management_if_requested(app.handle());
             if std::env::var("PET_PLUGIN_STORE").ok().as_deref() == Some("1") {
@@ -96,6 +101,7 @@ pub fn run() {
                         .lock()
                         .unwrap_or_else(|poisoned| poisoned.into_inner())
                         .remove(window.label());
+                    edge_window::forget(window.app_handle(), window.label());
                     if let Some(plugin_id) =
                         plugin_host::forget(window.app_handle(), window.label())
                     {
@@ -111,11 +117,13 @@ pub fn run() {
                 }
             }
             #[cfg(windows)]
-            if window.label() == "pet" {
-                if let tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
+            if let tauri::WindowEvent::ScaleFactorChanged { scale_factor, .. } = event {
+                if window.label() == "pet" {
                     if let Some(pet) = window.app_handle().get_webview_window("pet") {
                         raster_probe::apply(&pet, *scale_factor);
                     }
+                } else {
+                    edge_window::scale_changed(window.app_handle(), window.label(), *scale_factor);
                 }
             }
             #[cfg(not(windows))]

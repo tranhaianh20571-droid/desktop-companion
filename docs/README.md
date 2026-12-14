@@ -7,6 +7,6 @@
 | [AI 协作复盘拆分为独立插件](designs/coach-plugin.md) | 复盘插件化方案、契约改动、官方目录签名、P0–P5 实施计划与验收 | 实现插件宿主、复盘插件或核对契约时；评审状态 In Review |
 | [同窗待办验收](inline-todo-verification.md) | 构建、组件测试、原生GUI同窗展开与隔离数据操作的结果及边界 | 核对本轮是否实际验证、了解真实数据尚待接入时 |
 | [使用与构建](../README.md) | 右键待办的使用步骤、开发构建和验证边界 | 启动、构建、连接群务台时 |
-| [AI 协作复盘](../../.project-to-act/docs/desktop-companion-coach.md) | 历史决策与统计口径；**设计已迁至独立插件仓库** `desktop-companion-coach-plugin`（与宿主工作区并列） | 查历史决策时；日常改复盘功能去插件仓库 |
+| [AI 协作复盘](../../docs/designs/coach-history.md) | 历史决策与统计口径；**设计已迁至独立插件仓库** `desktop-companion-coach-plugin`（与宿主工作区并列） | 查历史决策时；日常改复盘功能去插件仓库 |
 
-整个工作区的进度和验收入口在[上级治理台账](../../.project-to-act/PROJECT_OVERVIEW.md)。历史材料按需查阅[归档索引](../../_archive/INDEX.md)。
+整个工作区的术语见上级 [GLOSSARY.md](../../GLOSSARY.md)，架构决策见 [docs/adr](../../docs/adr/)，待做事项在上级 `.scratch/`。

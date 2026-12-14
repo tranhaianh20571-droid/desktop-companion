@@ -29,7 +29,7 @@
 | 🟡 M-07 | P0 与 P2 缺可测出口：P0 没有阈值表与“测量值→决策”的映射；P2 只有“本地 zip 验证”，没有标签页可用与失败判据。 |
 | 🟡 M-08 | `build.py` 产出的 `catalog-entry.json` 是死产物，商店已改为不读额外索引。 |
 | 🟡 M-09 | 命令与仓库约定不符：`cargo test --locked` 用了裸 cargo（应走 `windows-cargo.cmd`）；`python build.py --check-version` 没定义；根下 `scripts/` 目录不存在。 |
-| 🟡 M-10 | P5 漏了仍在描述内置复盘的文档：`PRODUCT.md:10,25,28`、`README.md:17-23`、`docs/README.md:8` 与 `.project-to-act/docs/desktop-companion-coach.md`。 |
+| 🟡 M-10 | P5 漏了仍在描述内置复盘的文档：`PRODUCT.md:10,25,28`、`README.md:17-23`、`docs/README.md:8` 与工作区的复盘历史文档。 |
 | 🟡 M-11 | 边界门禁强度未定：没有 CI，`npm test` 前置是唯一出口；门禁自身测试必然含 `coach` 字样，例外规则没写。 |
 
 ## 措辞与数字

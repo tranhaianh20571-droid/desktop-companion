@@ -578,8 +578,7 @@ P2 出口：本地 zip 安装后菜单出现；`coach` 与 `model` 两个窗口�
 | `src/pet/PetSettings.test.tsx` | Modify | 按钮列表改为不含“模型设置…”。 |
 | `src/pet/popupLayout.test.ts` | Modify | 基线数字同步为 292；该文件确实存在。 |
 | `desktop-companion/PRODUCT.md` | Modify | 删掉把“AI 协作复盘窗口”当作核心旅程与设置窗口样式根的描述（`:10`、`:25`、`:28`）。 |
-| `desktop-companion/docs/README.md` | Modify | 更新指向 `.project-to-act/docs/desktop-companion-coach.md` 的入口，改为指向插件仓库。 |
-| `.project-to-act/docs/desktop-companion-coach.md` | Modify | 标注“设计已迁至插件仓库”，保留历史决策；更新 `docs/README.md` 登记。 |
+| `desktop-companion/docs/README.md` | Modify | 更新指向复盘历史文档的入口，改为指向插件仓库。 |
 | `scripts/check-host-boundary.mjs` | 不新增（P1 已创建） | 扫描宿主 `src/`、`src-tauri/src/`、`src-tauri/build.rs`、`capabilities/`、`tauri.conf.json`，出现 `coach`、`复盘`、`model_settings`、`model_connection`、`test_model_connection`、`templates`、`list_templates`、`open_coach` 即失败；同时扫描 `capabilities/` 的 `allow-*` 名。P4 起严格模式应为 0 命中。 |
 | `package.json` | Modify | 把 `check:boundary` 接入 `npm test` 前置；仓库没有 CI，这是唯一门禁入口。 |
 | `official/coach-0.1.0.zip` + `coach-0.1.0.sig` | Create | 加入复盘包并签名。 |
@@ -587,9 +586,9 @@ P2 出口：本地 zip 安装后菜单出现；`coach` 与 `model` 两个窗口�
 | `THIRD_PARTY_NOTICES.md` | Modify | Microsoft MIT 适配段随代码移出宿主，宿主声明同步删除，仓库内声明改指向插件仓库。 |
 | 版本锚点 | 本次不改 | 保持 `CARGO_PKG_VERSION = 0.1.0`、两个插件 `engines.pet` 一致。改成产品号单列为后续项：必须同时更新两个清单、升插件版本、重打包重签，并让不兼容在商店可见。 |
 
-### P5 文档与台账
+### P5 文档
 
-示例插件在 P1 出口就已可用（见 P1 表），本节只补文档与台账。
+示例插件在 P1 出口就已可用（见 P1 表），本节只补文档。
 
 | 文件 | 动作 | 说明 |
 | --- | --- | --- |
@@ -603,12 +602,6 @@ P2 出口：本地 zip 安装后菜单出现；`coach` 与 `model` 两个窗口�
 | `docs/designs/plugin-architecture.md` | Modify | 顶部标注“决策记录，字段以 `docs/plugins/` 与源码为准”；改写 §8、`:511-683` 实施表、`:695` P5 行与 12 处“v1.1 宿主内复盘”表述。 |
 | `README.md`（`desktop-companion/`） | Modify | 删除“新增插件只改 `src/plugins/index.ts`”“群务台是唯一数据来源”等过期描述。 |
 | `AGENTS.md`（工作区根） | Modify | 更新项目状态、插件版本、构建步骤、已知坑分工（宿主持久坑与插件仓库坑分离）。 |
-| `.project-to-act/PROJECT_PROGRESS.md` | Modify | 记录本次阶段与证据 ID。 |
-| `.project-to-act/PROJECT_VERSIONS.md` | Modify | 新增宿主版本行、两个插件版本行、宿主↔插件兼容矩阵。 |
-| `.project-to-act/PROJECT_FEATURES.md` | Modify | 改写复盘条目为外部仓库插件，新增契约文档与 catalog 商店条目。 |
-| `.project-to-act/PROJECT_ACCEPTANCE.md` | Modify | 新增证据与验收条目，续 E-079 起；先补上被引用但缺失的 E-067 索引行。 |
-| `.project-to-act/PROJECT_OVERVIEW.md` | Modify | 增加“纯宿主边界”与“商店改读签名目录”两条决策。 |
-| `.project-to-act/docs/README.md` | Modify | 登记新方案文档。 |
 
 ### Verification Plan
 

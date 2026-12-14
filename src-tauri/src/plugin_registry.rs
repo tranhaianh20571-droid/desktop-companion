@@ -78,23 +78,55 @@ pub struct EntryView {
     pub order: i64,
 }
 
+/// Window role: borderless, transparent and anchored to the pet.
+pub const POPUP_ROLE: &str = "popup";
+/// Window role: borderless, transparent, always on top, docked to the
+/// top-right corner of the primary monitor's work area.
+pub const EDGE_ROLE: &str = "edge";
+
 #[derive(Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct WindowContribution {
     pub id: String,
-    pub title: String,
+    /// Native window title. Only `edge` windows may omit it; those fall back
+    /// to the plugin name.
+    #[serde(default)]
+    pub title: Option<String>,
     pub width: f64,
-    pub height: f64,
+    /// Initial height in logical pixels. `edge` windows may omit it: the host
+    /// stretches them to the height of the monitor work area.
+    #[serde(default)]
+    pub height: Option<f64>,
     #[serde(default)]
     pub min_width: Option<f64>,
     #[serde(default)]
     pub min_height: Option<f64>,
     /// `popup` windows are borderless, transparent and anchored to the pet.
+    /// `edge` windows are docked to the top-right corner of the screen.
     #[serde(default)]
     pub role: Option<String>,
+    /// Open this window with the pet instead of waiting for the user. Only
+    /// valid with `role: "edge"`, and only honored for plugins that pass
+    /// `autostart_permitted`.
+    #[serde(default)]
+    pub autostart: Option<bool>,
     /// Optional package-relative UI path for this window (defaults to entry.ui).
     #[serde(default)]
     pub ui: Option<String>,
+}
+
+impl WindowContribution {
+    /// The declared role. An absent or empty `role` means an ordinary window.
+    pub fn role(&self) -> Option<&str> {
+        match self.role.as_deref() {
+            None | Some("") => None,
+            Some(role) => Some(role),
+        }
+    }
+
+    pub fn is_edge(&self) -> bool {
+        self.role() == Some(EDGE_ROLE)
+    }
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -237,6 +269,10 @@ pub struct PluginView {
     pub menu_label: String,
     #[serde(default)]
     pub menu_order: i64,
+    /// Current runtime visibility of the plugin's menu row. The manifest value
+    /// is used until the plugin calls `menu.setVisible`.
+    #[serde(default)]
+    pub menu_hidden: bool,
     /// `data:` URL of `contributes.menu.icon`; absent when the plugin ships none.
     #[serde(default)]
     pub menu_icon: Option<String>,
@@ -373,8 +409,8 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
         if !valid_window_id(&window.id) {
             return Err(format!("invalid window id: {}", window.id));
         }
-        if let Some(role) = &window.role {
-            if !role.is_empty() && role != "popup" {
+        if let Some(role) = window.role() {
+            if role != POPUP_ROLE && role != EDGE_ROLE {
                 return Err(format!("unsupported window role: {role}"));
             }
         }
@@ -382,6 +418,34 @@ fn validate_manifest(manifest: &PluginManifest) -> Result<(), String> {
             if !safe_relative(ui) {
                 return Err("window.ui must be a safe relative path".into());
             }
+        }
+        if window.is_edge() {
+            // The width is the only size an edge window keeps: it is docked
+            // with it and stretched to the work area height.
+            if !(window.width.is_finite() && window.width > 0.0) {
+                return Err(format!(
+                    "edge window width must be greater than zero: {}",
+                    window.id
+                ));
+            }
+        } else {
+            if window.autostart.is_some() {
+                return Err(format!(
+                    "window autostart is only allowed with role edge: {}",
+                    window.id
+                ));
+            }
+            if window.title.is_none() {
+                return Err(format!("window title is required: {}", window.id));
+            }
+            if window.height.is_none() {
+                return Err(format!("window height is required: {}", window.id));
+            }
+        }
+    }
+    if let Some(hidden) = manifest.contributes.menu.get("hidden") {
+        if !hidden.is_boolean() {
+            return Err("contributes.menu.hidden must be a boolean".into());
         }
     }
     if let Some(icon) = manifest
@@ -931,9 +995,9 @@ pub fn resolve(app: &AppHandle, id: &str) -> Result<InstalledPlugin, String> {
     resolve_at(&root, id)
 }
 
-/// Plugin ids allowed to use `lifecycle: pet`. The file lives outside
-/// `src-tauri/src/` so the host boundary gate can keep scanning the source for
-/// business words without matching this whitelist.
+/// Plugin ids allowed to use `lifecycle: pet` or a window with `autostart`.
+/// The file lives outside `src-tauri/src/` so the host boundary gate can keep
+/// scanning the source for business words without matching this whitelist.
 pub const OFFICIAL_IDS: &str = include_str!("../official-ids.txt");
 
 pub fn official_id_allowed(id: &str) -> bool {
@@ -942,6 +1006,47 @@ pub fn official_id_allowed(id: &str) -> bool {
         .map(str::trim)
         .filter(|line| !line.is_empty() && !line.starts_with('#'))
         .any(|line| line == id)
+}
+
+/// Whether a plugin may run something without the user opening it: a
+/// persistent sidecar or a window declared with `autostart`. It is a
+/// permission granted by the compile-time official id list plus a clean file
+/// manifest; the `source` label alone never grants it.
+pub fn autostart_permitted(id: &str, integrity: &str) -> bool {
+    official_id_allowed(id) && integrity == "ok"
+}
+
+impl PluginManifest {
+    /// Whether the menu row starts hidden. Older manifests without the field
+    /// keep the historical visible behavior.
+    pub fn menu_hidden(&self) -> bool {
+        self.contributes
+            .menu
+            .get("hidden")
+            .and_then(Value::as_bool)
+            .unwrap_or(false)
+    }
+
+    /// Windows declared with `autostart: true`, before the permission check.
+    pub fn autostart_declared(&self) -> impl Iterator<Item = &WindowContribution> {
+        self.contributes
+            .windows
+            .iter()
+            .filter(|window| window.is_edge() && window.autostart == Some(true))
+    }
+}
+
+/// The windows of a plugin that start with the pet: those declared with
+/// `autostart: true`, and only while the plugin passes `autostart_permitted`.
+pub fn autostart_plan<'a>(
+    id: &str,
+    integrity: &str,
+    manifest: &'a PluginManifest,
+) -> Vec<&'a WindowContribution> {
+    if !autostart_permitted(id, integrity) {
+        return Vec::new();
+    }
+    manifest.autostart_declared().collect()
 }
 
 /// Compute the file manifest for packages installed before it existed, then
@@ -1088,6 +1193,11 @@ fn read_icon(plugin: &InstalledPlugin, relative: &str) -> Result<String, String>
 }
 
 pub fn view(plugin: &InstalledPlugin) -> PluginView {
+    view_with_menu_hidden(plugin, plugin.manifest.menu_hidden())
+}
+
+/// Build the frontend view with the current in-memory menu visibility.
+pub fn view_with_menu_hidden(plugin: &InstalledPlugin, menu_hidden: bool) -> PluginView {
     let menu = &plugin.manifest.contributes.menu;
     let menu_label = menu
         .get("label")
@@ -1159,6 +1269,7 @@ pub fn view(plugin: &InstalledPlugin) -> PluginView {
         has_sidecar: plugin.manifest.sidecar.is_some(),
         menu_label,
         menu_order,
+        menu_hidden,
         menu_icon,
         previous_version,
         settings_entries,
@@ -1272,6 +1383,36 @@ mod tests {
         let manifest = manifest_with(r#""menu": { "label": "Hello", "window": "missing" }"#);
         let parsed: PluginManifest = serde_json::from_str(&manifest).unwrap();
         assert!(validate_manifest(&parsed).is_err());
+    }
+
+    #[test]
+    fn menu_hidden_defaults_to_false_and_honors_manifest_boolean() {
+        let root = tempfile::tempdir().unwrap();
+        for (contributes, expected) in [
+            (r#""menu": { "label": "Hello" }"#, false),
+            (r#""menu": { "hidden": false }"#, false),
+            (r#""menu": { "hidden": true }"#, true),
+        ] {
+            let zip_path = root.path().join("menu.zip");
+            make_custom_zip(&zip_path, &manifest_with(contributes), &[]);
+            let plugin = install_local_at(root.path(), &zip_path, "local").unwrap();
+            assert_eq!(plugin.manifest.menu_hidden(), expected);
+            assert_eq!(view(&plugin).menu_hidden, expected);
+        }
+    }
+
+    #[test]
+    fn menu_hidden_rejects_non_boolean_values() {
+        let root = tempfile::tempdir().unwrap();
+        for hidden in [r#""true""#, "1", "null", "{}"] {
+            let zip_path = root.path().join("bad-menu.zip");
+            let manifest = manifest_with(&format!(r#""menu": {{ "hidden": {hidden} }}"#));
+            make_custom_zip(&zip_path, &manifest, &[]);
+            let error = install_local_at(root.path(), &zip_path, "local")
+                .err()
+                .expect("non-boolean menu.hidden must be rejected");
+            assert!(error.contains("contributes.menu.hidden must be a boolean"), "{error}");
+        }
     }
 
     #[test]
@@ -1537,5 +1678,265 @@ mod tests {
         zip.write_all(b"no").unwrap();
         zip.finish().unwrap();
         assert!(install_local_at(root.path(), &zip_path, "local").is_err());
+    }
+
+    fn windows_manifest(id: &str, windows: &str) -> String {
+        format!(
+            r#"{{
+              "schemaVersion": 1,
+              "id": "{id}",
+              "name": "Hello",
+              "version": "0.1.0",
+              "engines": {{ "pet": ">=0.1.0, <0.2.0", "api": 1 }},
+              "entry": {{ "ui": "ui/index.html" }},
+              "contributes": {{ "windows": [{windows}] }}
+            }}"#
+        )
+    }
+
+    fn install_manifest(
+        root: &Path,
+        zip_name: &str,
+        manifest: &str,
+    ) -> Result<InstalledPlugin, String> {
+        let zip_path = root.join(zip_name);
+        make_custom_zip(&zip_path, manifest, &[]);
+        install_local_at(root, &zip_path, "local")
+    }
+
+    fn autostart_ids(id: &str, integrity: &str, manifest: &PluginManifest) -> Vec<String> {
+        autostart_plan(id, integrity, manifest)
+            .into_iter()
+            .map(|window| window.id.clone())
+            .collect()
+    }
+
+    /// An id from the real whitelist, so the tests follow the shipped list.
+    fn first_official_id() -> String {
+        OFFICIAL_IDS
+            .lines()
+            .map(str::trim)
+            .find(|line| !line.is_empty() && !line.starts_with('#'))
+            .expect("official-ids.txt lists at least one id")
+            .to_string()
+    }
+
+    #[test]
+    fn edge_window_installs_without_title_or_height_and_declares_autostart() {
+        let root = tempfile::tempdir().unwrap();
+        let plugin = install_manifest(
+            root.path(),
+            "edge.zip",
+            &windows_manifest(
+                "com.example.hello",
+                r#"{ "id": "main", "title": "Main", "width": 600, "height": 400 },
+                   { "id": "rail", "role": "edge", "autostart": true, "width": 480 },
+                   { "id": "ticker", "role": "edge", "width": 120, "height": 10, "title": "Ticker" },
+                   { "id": "quiet", "role": "edge", "autostart": false, "width": 100 }"#,
+            ),
+        )
+        .unwrap();
+        let windows = &plugin.manifest.contributes.windows;
+        // edge 窗口可以不写 title 与 height：高度由宿主按工作区决定。
+        assert_eq!(windows[1].title, None);
+        assert_eq!(windows[1].height, None);
+        assert_eq!(windows[2].title.as_deref(), Some("Ticker"));
+        // 只有声明了 autostart 的 edge 窗口才随桌宠启动；普通窗口、未声明的
+        // edge 窗口和显式写 false 的 edge 窗口都不算。
+        let declared: Vec<&str> = plugin
+            .manifest
+            .autostart_declared()
+            .map(|window| window.id.as_str())
+            .collect();
+        assert_eq!(declared, ["rail"]);
+    }
+
+    #[test]
+    fn unknown_window_role_is_rejected() {
+        let root = tempfile::tempdir().unwrap();
+        for role in ["overlay", "Edge", "edge ", "edging"] {
+            let manifest = windows_manifest(
+                "com.example.hello",
+                &format!(
+                    r#"{{ "id": "main", "title": "Main", "width": 600, "height": 400, "role": "{role}" }}"#
+                ),
+            );
+            let error = install_manifest(root.path(), "bad-role.zip", &manifest)
+                .err()
+                .unwrap_or_else(|| panic!("role {role:?} should be rejected"));
+            assert!(
+                error.contains(&format!("unsupported window role: {role}")),
+                "{role:?}: {error}"
+            );
+        }
+        // popup 角色与不写 role 的窗口照常可装。
+        install_manifest(
+            root.path(),
+            "popup.zip",
+            &windows_manifest(
+                "com.example.hello",
+                r#"{ "id": "pop", "title": "Pop", "role": "popup", "width": 232, "height": 462 },
+                   { "id": "plain", "title": "Plain", "width": 300, "height": 200 }"#,
+            ),
+        )
+        .unwrap();
+    }
+
+    #[test]
+    fn autostart_is_rejected_on_any_window_that_is_not_edge() {
+        let root = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "plain window",
+                r#"{ "id": "main", "title": "Main", "width": 600, "height": 400, "autostart": true }"#,
+            ),
+            (
+                "popup window",
+                r#"{ "id": "pop", "title": "Pop", "role": "popup", "width": 232, "height": 462, "autostart": true }"#,
+            ),
+            (
+                "explicit false",
+                r#"{ "id": "main", "title": "Main", "width": 600, "height": 400, "autostart": false }"#,
+            ),
+        ];
+        for (label, window) in cases {
+            let error = install_manifest(
+                root.path(),
+                "bad-autostart.zip",
+                &windows_manifest("com.example.hello", window),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{label} should be rejected"));
+            assert!(
+                error.contains("window autostart is only allowed with role edge"),
+                "{label}: {error}"
+            );
+        }
+    }
+
+    #[test]
+    fn edge_window_width_must_be_a_positive_number() {
+        let root = tempfile::tempdir().unwrap();
+        let cases = [
+            (
+                "zero",
+                r#"{ "id": "rail", "role": "edge", "width": 0 }"#,
+                "edge window width must be greater than zero",
+            ),
+            (
+                "negative",
+                r#"{ "id": "rail", "role": "edge", "width": -480 }"#,
+                "edge window width must be greater than zero",
+            ),
+            ("missing", r#"{ "id": "rail", "role": "edge" }"#, "missing field `width`"),
+        ];
+        for (label, window, expected) in cases {
+            let error = install_manifest(
+                root.path(),
+                "bad-width.zip",
+                &windows_manifest("com.example.hello", window),
+            )
+            .err()
+            .unwrap_or_else(|| panic!("{label} width should be rejected"));
+            assert!(error.contains(expected), "{label}: {error}");
+        }
+    }
+
+    #[test]
+    fn ordinary_windows_still_require_title_and_height() {
+        let root = tempfile::tempdir().unwrap();
+        let no_height = install_manifest(
+            root.path(),
+            "no-height.zip",
+            &windows_manifest("com.example.hello", r#"{ "id": "main", "title": "Main", "width": 600 }"#),
+        )
+        .err()
+        .unwrap();
+        assert!(no_height.contains("window height is required"), "{no_height}");
+        let no_title = install_manifest(
+            root.path(),
+            "no-title.zip",
+            &windows_manifest("com.example.hello", r#"{ "id": "main", "width": 600, "height": 400 }"#),
+        )
+        .err()
+        .unwrap();
+        assert!(no_title.contains("window title is required"), "{no_title}");
+    }
+
+    #[test]
+    fn autostart_needs_an_official_id_and_a_clean_file_manifest() {
+        let root = tempfile::tempdir().unwrap();
+        let rail = r#"{ "id": "rail", "role": "edge", "autostart": true, "width": 480 }"#;
+
+        // 非官方插件：装得上，但声明了 autostart 的窗口也不会自启动。
+        let local = install_manifest(
+            root.path(),
+            "local.zip",
+            &windows_manifest("com.example.hello", rail),
+        )
+        .unwrap();
+        assert_eq!(local.manifest.autostart_declared().count(), 1);
+        assert!(autostart_plan("com.example.hello", "ok", &local.manifest).is_empty());
+
+        // 官方插件 + 完整性 ok：自启动的就是声明的那个窗口。
+        let official_id = first_official_id();
+        install_manifest(
+            root.path(),
+            "official.zip",
+            &windows_manifest(&official_id, rail),
+        )
+        .unwrap();
+        assert_eq!(check_integrity_at(root.path(), &official_id).unwrap(), "ok");
+        let installed = list_at(root.path()).unwrap();
+        let official = installed
+            .iter()
+            .find(|plugin| plugin.manifest.id == official_id)
+            .unwrap();
+        assert_eq!(
+            autostart_ids(&official_id, "ok", &official.manifest),
+            ["rail"]
+        );
+        // 白名单按完整 id 匹配，前缀相同的 id 不算官方。
+        assert!(!autostart_permitted(&format!("{official_id}x"), "ok"));
+
+        // 文件被改动后完整性变为 modified：不再自启动。
+        fs::write(official.root.join("ui/index.html"), b"<html>changed</html>").unwrap();
+        let status = check_integrity_at(root.path(), &official_id).unwrap();
+        assert_eq!(status, "modified");
+        assert!(autostart_ids(&official_id, &status, &official.manifest).is_empty());
+        // 还没有文件清单的旧安装（unknown）同样不自启动。
+        assert!(autostart_ids(&official_id, "unknown", &official.manifest).is_empty());
+    }
+
+    /// A verdict only describes the files it was made on. Repairing a plugin
+    /// puts the same package back (same hash), and it must count as intact
+    /// again for whoever asks next, in the same pet session.
+    #[test]
+    fn reinstalling_the_same_package_clears_a_modified_verdict() {
+        let root = tempfile::tempdir().unwrap();
+        let official_id = first_official_id();
+        let manifest = windows_manifest(
+            &official_id,
+            r#"{ "id": "rail", "role": "edge", "autostart": true, "width": 480 }"#,
+        );
+        let zip_path = root.path().join("official.zip");
+        make_custom_zip(&zip_path, &manifest, &[]);
+        let first = install_local_at(root.path(), &zip_path, "official").unwrap();
+        let intact = check_integrity_at(root.path(), &official_id).unwrap();
+        assert_eq!(intact, "ok");
+        assert_eq!(autostart_ids(&official_id, &intact, &first.manifest), ["rail"]);
+
+        // 文件被改动：按现在的文件，自启动被拒。
+        fs::write(first.root.join("ui/index.html"), b"<html>changed</html>").unwrap();
+        let modified = check_integrity_at(root.path(), &official_id).unwrap();
+        assert_eq!(modified, "modified");
+        assert!(autostart_ids(&official_id, &modified, &first.manifest).is_empty());
+
+        // 同一个包装回去（商店的「修复安装」）：包哈希没变，判定按现在的文件重新给出。
+        let again = install_local_at(root.path(), &zip_path, "official").unwrap();
+        assert_eq!(again.current.sha256, first.current.sha256);
+        let repaired = check_integrity_at(root.path(), &official_id).unwrap();
+        assert_eq!(repaired, "ok");
+        assert_eq!(autostart_ids(&official_id, &repaired, &again.manifest), ["rail"]);
     }
 }

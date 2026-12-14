@@ -5,7 +5,7 @@
 ## 阅读顺序
 
 1. [清单 manifest](manifest.md) — `plugin.json` 的字段、校验规则与窗口声明。
-2. [RPC](rpc.md) — 页面与宿主之间的 8 个方法、令牌和错误信封。
+2. [RPC](rpc.md) — 页面与宿主之间的 10 个方法、令牌和错误信封。
 3. [侧车 sidecar](sidecar.md) — 本机子进程的启动、健康检查、端点白名单与退出。
 4. [打包](packaging.md) — zip 布局、体积上限、签名与官方目录。
 5. [安全](security.md) — 权限、CSP、密钥归属、未验证来源与完整性。
@@ -25,7 +25,7 @@ hello-plugin/
 - `schemaVersion`：当前固定 `1`。宿主拒绝其他值。
 - `engines.api`：RPC 契约版本，当前固定 `1`。
 - `engines.pet`：宿主 semver 范围，例如 `">=0.1.0, <0.2.0"`。不匹配的插件仍会出现在已安装列表与商店，但菜单不显示，并给出原因。
-- 宿主版本目前是 `CARGO_PKG_VERSION = 0.1.0`；改成产品号是后续单独版本动作。
+- 宿主版本目前是 `CARGO_PKG_VERSION = 0.1.1`；改成产品号是后续单独版本动作。0.1.1 起支持贴边窗口（`role: "edge"`）、`autostart`、`window.setRegions`、`menu.hidden`、`menu.setVisible` 和 `pluginactivate`，用到它们的插件把 `engines.pet` 写成 `">=0.1.1, <0.2.0"`。
 
 ## 官方插件仓库
 

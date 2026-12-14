@@ -7,12 +7,12 @@ import { PanelHost } from '@/panel/PanelHost'
 import { buildRegistry } from '@/shell/pluginRegistry'
 import { plugins } from '@/plugins'
 import { isDrag, type Point } from './gesture'
-import { pickQuip } from './quips'
+import { pickThemedQuip } from './quips'
 import { menuBox, popupBox, settingsBox } from './popupLayout'
 import { PetSettings } from './PetSettings'
 import { PluginIcon, SettingsIcon, StoreIcon } from './PetIcons'
 import { fitScale, readDisplayedViewport, type PetViewport } from './viewport'
-import whaleSprite from './sprites/whale.png'
+import { MOODS, MOOD_HOLD_MS, SLEEP_AFTER_MS, moodForTheme, type Mood } from './mood'
 
 /** 插件窗口打开失败时的提示：WebView2 被后台更新时给出可行动的文案。 */
 function openFailureMessage(error: unknown, fallback: string): string {
@@ -34,6 +34,9 @@ function pluginIcon(plugin: PluginInfo, fallback: ReactNode): MenuIcon {
   if (plugin.menuIcon) return { kind: 'image', src: plugin.menuIcon, alt: '' }
   return svgIcon(fallback)
 }
+
+const visibleMenuPlugins = (plugins: PluginInfo[]) =>
+  plugins.filter((plugin) => plugin.compatible !== false && plugin.menuHidden !== true && plugin.windowIds.length > 0)
 
 interface Props { config: AppConfig; onConfigChange: (next: AppConfig) => void }
 
@@ -66,13 +69,34 @@ export function PetView({ config, onConfigChange }: Props) {
   const hideTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
   const petButton = useRef<HTMLDivElement>(null)
 
-  useEffect(() => () => { if (hideTimer.current) clearTimeout(hideTimer.current) }, [])
+  const [mood, setMood] = useState<Mood>('idle')
+  const moodTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const sleepTimer = useRef<ReturnType<typeof setTimeout> | null>(null)
+  const lastQuip = useRef('')
+
+  useEffect(() => () => {
+    for (const timer of [hideTimer, moodTimer, sleepTimer]) if (timer.current) clearTimeout(timer.current)
+  }, [])
+  // 换表情：除待机外都只保持一会儿，和气泡一起回到待机。
+  const showMood = useCallback((next: Mood) => {
+    setMood(next)
+    if (moodTimer.current) clearTimeout(moodTimer.current)
+    moodTimer.current = next === 'idle' ? null : setTimeout(() => setMood('idle'), MOOD_HOLD_MS)
+  }, [])
   const say = useCallback((text?: string) => {
     if (!showQuips && !text) return
-    setQuip((previous) => text ?? pickQuip('all', previous))
+    let next = text
+    // 自己说的话按台词主题换表情；报错提示不换。
+    if (!next) {
+      const picked = pickThemedQuip('all', lastQuip.current)
+      next = picked.text
+      showMood(moodForTheme(picked.theme))
+    }
+    lastQuip.current = next
+    setQuip(next)
     if (hideTimer.current) clearTimeout(hideTimer.current)
     hideTimer.current = setTimeout(() => setQuip(''), 3200)
-  }, [showQuips])
+  }, [showQuips, showMood])
 
   // 窗口尺寸切换是异步的。切换进行中又来新请求（比如刚收起就马上右键）时不丢弃，
   // 记下最新一次，等当前切换完成后再执行，避免“点了没反应”。
@@ -100,7 +124,9 @@ export function PetView({ config, onConfigChange }: Props) {
       changing.current = false
       const nextRequest = queued.current
       queued.current = null
-      if (nextRequest && nextRequest.mode !== shown.current) void changeSurface(nextRequest.mode, nextRequest.id, nextRequest.rows)
+      // 同 mode 的请求也可能带有新的行数（例如菜单显隐变化），不能按 mode
+      // 相同就丢弃；始终执行最新排队的这一次。
+      if (nextRequest) void changeSurface(nextRequest.mode, nextRequest.id, nextRequest.rows)
     }
   }
   const openPanel = async (id: string) => {
@@ -154,7 +180,7 @@ export function PetView({ config, onConfigChange }: Props) {
   const openSettingsEntry = async (pluginId: string, windowId: string) => {
     try {
       await changeSurface('pet')
-      await pluginApi.open(pluginId, windowId)
+      await pluginApi.open(pluginId, windowId, 'settings')
     } catch (error) {
       say(openFailureMessage(error, '暂时无法打开，请重试。'))
     }
@@ -179,7 +205,7 @@ export function PetView({ config, onConfigChange }: Props) {
     }
     try {
       await changeSurface('pet')
-      await pluginApi.open(plugin.id, windowId)
+      await pluginApi.open(plugin.id, windowId, 'menu')
     } catch (error) {
       say(openFailureMessage(error, '暂时无法打开插件，请重试。'))
     }
@@ -192,8 +218,7 @@ export function PetView({ config, onConfigChange }: Props) {
       say('暂时无法打开插件窗口，请重试。')
     }
   }
-  const pluginItems: MenuItem[] = [...installedPlugins]
-    .filter((plugin) => plugin.compatible !== false && plugin.windowIds.length > 0)
+  const pluginItems: MenuItem[] = visibleMenuPlugins(installedPlugins)
     .sort((a, b) => a.menuOrder - b.menuOrder || a.name.localeCompare(b.name))
     .map((plugin) => ({
       id: `manifest-${plugin.id}`,
@@ -215,7 +240,7 @@ export function PetView({ config, onConfigChange }: Props) {
   // 浮层基线尺寸已经含 1 个插件（待办）和它的 1 条设置行；只有超出基线的行才把窗口撑高。
   // 这样只装待办时窗口尺寸与以前完全一致，多装插件才变高。
   const BASE_ROWS = 1
-  // 右键小鲸鱼：收起时打开菜单，展开任何内容时收起。
+  // 右键小灯笼鱼：收起时打开菜单，展开任何内容时收起。
   // “开还是关”必须在任何 await 之前判定并记下：拉插件列表期间若再来一次右键，
   // 要按“已打开”处理去收起，而不是又开一次。
   const toggleMenu = (openedWithKeyboard: boolean) => {
@@ -228,7 +253,7 @@ export function PetView({ config, onConfigChange }: Props) {
       const next = await refreshPlugins()
       // 拉列表期间用户已经改了主意（又右键、按 Esc、点了收起）：不再把菜单弹回来。
       if (target.current !== 'menu') return
-      const count = next ? next.filter((plugin) => plugin.windowIds.length > 0).length : pluginItems.length
+      const count = next ? visibleMenuPlugins(next).length : pluginItems.length
       await changeSurface('menu', undefined, Math.max(0, count - BASE_ROWS))
     })()
   }
@@ -240,8 +265,30 @@ export function PetView({ config, onConfigChange }: Props) {
     await changeSurface('settings', undefined, Math.max(0, count - BASE_ROWS))
   }
 
+  // 插件可在运行时显示/隐藏自己的菜单项。收到通知后重新拉取最新状态；
+  // 菜单正开着时还要按新的行数重新撑高原生 surface。
+  useEffect(() => {
+    let disposed = false
+    let unlisten: (() => void) | undefined
+    void pluginApi.onMenuChanged(() => {
+      void (async () => {
+        const next = await refreshPlugins()
+        if (disposed || target.current !== 'menu' || !next) return
+        const count = visibleMenuPlugins(next).length
+        await changeSurface('menu', undefined, Math.max(0, count - BASE_ROWS))
+      })()
+    }).then((stop) => {
+      if (disposed) stop()
+      else unlisten = stop
+    }).catch(() => { /* 非原生预览没有事件通道。 */ })
+    return () => {
+      disposed = true
+      unlisten?.()
+    }
+  }, [refreshPlugins])
+
   // 原生层返回的是逻辑尺寸，但 WebView2 的缩放和 Windows 系统缩放可能不同步（实测 128 逻辑像素的窗口
-  // 里视口只有 91px）。按“实际看到的视口”等比缩放整个内容层，保证小鲸鱼和浮层都能完整落在窗口内。
+  // 里视口只有 91px）。按“实际看到的视口”等比缩放整个内容层，保证小灯笼鱼和浮层都能完整落在窗口内。
   // innerWidth 是布局视口，页面缩放/系统文字缩放后它会和 visualViewport 不一致；用小的那个。
   // 最小化、锁屏或显示器休眠时视口会短暂变成 0×0；这种值必须忽略，否则缩放会掉回 1。
   const initialViewport = (): PetViewport | null => {
@@ -317,6 +364,20 @@ export function PetView({ config, onConfigChange }: Props) {
     document.addEventListener('contextmenu', block)
     return () => document.removeEventListener('contextmenu', block)
   }, [])
+  // 闲置久了犯困、灯变暗。任何交互都叫醒它并重新计时；展开菜单或浮层时不犯困。
+  const wake = useCallback(() => {
+    if (sleepTimer.current) clearTimeout(sleepTimer.current)
+    setMood((current) => (current === 'sleepy' ? 'idle' : current))
+    const doze = () => {
+      if (shown.current !== 'pet') { sleepTimer.current = setTimeout(doze, SLEEP_AFTER_MS); return }
+      sleepTimer.current = null
+      showMood('sleepy')
+    }
+    sleepTimer.current = setTimeout(doze, SLEEP_AFTER_MS)
+  }, [showMood])
+  useEffect(() => { wake() }, [wake])
+  const look = MOODS[mood]
+
   const fit = fitScale(viewport, surface.width, surface.height)
 
   return (
@@ -341,14 +402,16 @@ export function PetView({ config, onConfigChange }: Props) {
       <div className="pet-dock" style={{ left: surface.petX, top: surface.petY }}>
         {quip && <div className="pet-bubble" role="status">{quip}</div>}
         <div ref={petButton} className="pet-body" role="button" tabIndex={0} aria-label="桌宠，右键打开或收起菜单" aria-expanded={surface.mode !== 'pet'}
-          onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); if (!dragging.current) { start.current = null; toggleMenu(false) } }}
+          onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); wake(); if (!dragging.current) { start.current = null; toggleMenu(false) } }}
           onKeyDown={(e) => {
+            wake()
             if (e.key === 'ContextMenu' || (e.shiftKey && e.key === 'F10')) { e.preventDefault(); toggleMenu(true) }
             else if (e.key === 'Enter' || e.key === ' ') { e.preventDefault(); say() }
           }}
           onPointerDown={(e) => {
             if (e.button !== 0) return
-            // 捕获指针：鼠标移出小鲸鱼区域时仍能收到移动事件。菜单或待办展开时也可以拖。
+            wake()
+            // 捕获指针：鼠标移出小灯笼鱼区域时仍能收到移动事件。菜单或待办展开时也可以拖。
             e.currentTarget.setPointerCapture(e.pointerId)
             start.current = { x: e.screenX, y: e.screenY }
             dragging.current = false
@@ -378,7 +441,10 @@ export function PetView({ config, onConfigChange }: Props) {
             start.current = null
             if (dragging.current) void finishDrag()
           }}>
-          <img className="pet-sprite" src={whaleSprite} alt="蓝色小鲸鱼" draggable={false} />
+          <div className="pet-art" data-mood={mood}>
+            <span className="pet-lure" aria-hidden="true" style={{ left: `${look.lureX}%`, top: `${look.lureY}%`, opacity: look.glow }} />
+            <img className="pet-sprite" src={look.src} alt="小灯笼鱼" draggable={false} />
+          </div>
         </div>
       </div>
     </div>

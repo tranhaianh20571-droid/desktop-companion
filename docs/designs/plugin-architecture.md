@@ -682,7 +682,6 @@ v1 不交付复盘插件。v1.1 的 sidecar 由现有 Rust 的 `coach`、`coach_
 | `DC/src/coach/hiddenEntries.test.ts` | Modify | 设置 RPC 持久化；旧 localStorage 迁移；quiz 历史迁移。 |
 | `DC/nh-tmp/plugin-e2e.ps1` | Create | Windows 实机：安装、启动、崩溃、卸载、10 次启停、日志、无孤儿。 |
 | `DC/nh-tmp/plugin-migration-fixture.py` | Create | 生成合成旧库/WAL/blob；迁移和回滚 dry-run。 |
-| `.project-to-act/PROJECT_ACCEPTANCE.md` | Modify | 实现完成后记录新证据、测试命令、已知限制。 |
 
 ### 7. 实施顺序与依赖
 
@@ -707,7 +706,7 @@ v1 不交付复盘插件。v1.1 的 sidecar 由现有 Rust 的 `coach`、`coach_
 * **实机**：干净 Windows 10/11 x64 虚拟机；安装待办插件；真实鼠标操作看板和管理页；连续启停 10 次；卸载；本地安装一个示例插件。
 * **迁移**：现有安装的副本上 dry-run；核对任务数、最大 ID、blob 数、媒体抽检；模拟旧服务拒绝退出、磁盘不足、端口占用、新 sidecar 启动失败；回滚后旧服务计数一致；回滚前导出可用。
 * **性能**：记录 sidecar 就绪时间、看板首屏、常驻内存、安装包大小、迁移耗时；未达标时记录原因，不修改验收口径掩盖。
-* **证据**：每阶段把命令、退出码、哈希、截图/日志路径写入 `.project-to-act/PROJECT_ACCEPTANCE.md`；未实测的项目明确写“未验证”。
+* **证据**：每阶段把命令、退出码、哈希、截图/日志路径写入对应阶段的 `spikes/*-REPORT.md`；未实测的项目明确写“未验证”。
 
 ### 9. Acceptance Matrix
 

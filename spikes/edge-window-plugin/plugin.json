@@ -1,0 +1,21 @@
+{
+  "schemaVersion": 1,
+  "id": "com.desktopcompanion.edgeprobe",
+  "name": "贴边窗口探针",
+  "version": "0.2.0",
+  "engines": { "pet": ">=0.1.1, <0.2.0", "api": 1 },
+  "entry": { "ui": "ui/index.html" },
+  "contributes": {
+    "menu": { "label": "贴边窗口探针", "window": "control", "order": 950 },
+    "windows": [
+      { "id": "rail", "role": "edge", "autostart": true, "width": 480 },
+      {
+        "id": "control",
+        "title": "贴边窗口探针 · 控制台",
+        "ui": "ui/control/index.html",
+        "width": 480,
+        "height": 380
+      }
+    ]
+  }
+}

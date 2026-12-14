@@ -2,7 +2,7 @@ import {
   ChatIcon, ChevronRightIcon, CloseIcon, ExitIcon, LockClosedIcon, LockOpenIcon, TodoIcon,
 } from './PetIcons'
 import { SeaAmbient } from '@/components/SeaAmbient'
-import whaleSprite from './sprites/whale.png'
+import petMark from './sprites/lanternfish/mark.png'
 
 /** 插件通过清单贡献到设置浮层的一行：图标 + 文字，点击打开该插件的某个窗口。 */
 export interface SettingsRow {
@@ -38,7 +38,7 @@ export function PetSettings({ locked, showQuips, pluginRows, onToggleLock, onTog
 
       <header className="pet-settings__head">
         <span className="pet-settings__avatar" aria-hidden="true">
-          <img src={whaleSprite} alt="" draggable={false} />
+          <img src={petMark} alt="" draggable={false} />
         </span>
         <h1>设置</h1>
         <button className="pet-settings__close" type="button" aria-label="关闭设置" title="关闭设置" onClick={onClose}>
@@ -48,7 +48,7 @@ export function PetSettings({ locked, showQuips, pluginRows, onToggleLock, onTog
 
       <div className="pet-settings__body">
         <div className="pet-settings__group">
-          <label className="pet-settings__switch-row" title="开启后小鲸鱼固定在桌面，不能拖动">
+          <label className="pet-settings__switch-row" title="开启后小灯笼鱼固定在桌面，不能拖动">
             {locked
               ? <LockClosedIcon className="pet-settings__row-icon" />
               : <LockOpenIcon className="pet-settings__row-icon" />}
@@ -56,7 +56,7 @@ export function PetSettings({ locked, showQuips, pluginRows, onToggleLock, onTog
             <input className="pet-settings__switch" type="checkbox" role="switch"
               aria-label="锁定位置" checked={locked} onChange={onToggleLock} />
           </label>
-          <label className="pet-settings__switch-row" title="关闭后左键点击小鲸鱼不说话">
+          <label className="pet-settings__switch-row" title="关闭后左键点击小灯笼鱼不说话">
             <ChatIcon className="pet-settings__row-icon" />
             <span className="pet-settings__row-title">点击说话</span>
             <input className="pet-settings__switch" type="checkbox" role="switch"

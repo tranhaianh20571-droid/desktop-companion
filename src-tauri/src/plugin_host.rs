@@ -1,3 +1,4 @@
+use crate::plugin_menu::{MenuVisibilityState, MENU_CHANGED_EVENT};
 use crate::plugin_registry::{self, PluginView};
 use crate::plugin_sidecar::{self, SidecarSpec};
 use crate::surface::PetSurfaceState;
@@ -11,7 +12,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tauri::{
-    AppHandle, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
+    AppHandle, Emitter, Manager, PhysicalPosition, WebviewUrl, WebviewWindow, WebviewWindowBuilder,
 };
 
 #[cfg(windows)]
@@ -26,6 +27,64 @@ use windows::Win32::System::Threading::{OpenProcess, TerminateProcess, PROCESS_T
 pub struct Session {
     token: String,
     plugin_id: String,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ActivationSource {
+    Menu,
+    Settings,
+    WindowOpen,
+}
+
+impl ActivationSource {
+    fn parse(value: &str) -> Result<Self, String> {
+        match value {
+            "menu" => Ok(Self::Menu),
+            "settings" => Ok(Self::Settings),
+            "window.open" => Ok(Self::WindowOpen),
+            _ => Err("activation source must be menu, settings or window.open".into()),
+        }
+    }
+
+    fn as_str(self) -> &'static str {
+        match self {
+            Self::Menu => "menu",
+            Self::Settings => "settings",
+            Self::WindowOpen => "window.open",
+        }
+    }
+}
+
+fn command_activation(source: Option<&str>) -> Result<Option<ActivationSource>, String> {
+    source.map(ActivationSource::parse).transpose()
+}
+
+fn activation_script(source: ActivationSource) -> Result<String, String> {
+    let detail = serde_json::to_string(&json!({ "source": source.as_str() }))
+        .map_err(|error| error.to_string())?;
+    Ok(format!(
+        "window.dispatchEvent(new CustomEvent(\"pluginactivate\",{{detail:{detail}}}))"
+    ))
+}
+
+fn dispatch_activation(window: &WebviewWindow, source: ActivationSource) {
+    match activation_script(source) {
+        Ok(script) => {
+            if let Err(error) = window.eval(&script) {
+                log_window(
+                    window.app_handle(),
+                    &format!(
+                        "window {} could not receive pluginactivate: {error}",
+                        window.label()
+                    ),
+                );
+            }
+        }
+        Err(error) => log_window(
+            window.app_handle(),
+            &format!("could not build pluginactivate event: {error}"),
+        ),
+    }
 }
 
 /// Plugin package documents get this policy. `connect-src` must include
@@ -217,8 +276,7 @@ pub fn sidecar_persistent(app: &AppHandle, plugin_id: &str) -> bool {
             // Persistent lifecycle is a permission granted by the compile-time
             // id list plus a clean file manifest. `source: official` alone is
             // only a label and must not grant auto-start.
-            plugin_registry::official_id_allowed(&plugin.manifest.id)
-                && plugin.current.integrity == "ok"
+            plugin_registry::autostart_permitted(&plugin.manifest.id, &plugin.current.integrity)
                 && plugin
                     .manifest
                     .sidecar
@@ -229,51 +287,147 @@ pub fn sidecar_persistent(app: &AppHandle, plugin_id: &str) -> bool {
         .unwrap_or(false)
 }
 
-/// Start sidecars that must live for the whole pet session (`lifecycle: pet`).
-/// This keeps the todo collector running even when no plugin window is open.
-pub fn start_persistent_sidecars(app: &AppHandle) {
+/// Start what runs without the user opening it: the sidecars declared with
+/// `lifecycle: pet` and the windows declared with `autostart`. Runs once at
+/// startup, after the plugins are loaded, and again after an install, update or
+/// rollback.
+///
+/// Each plugin's integrity is compared with its file manifest on every run and
+/// never cached: a repair or a rollback can put the same package back while the
+/// pet is running, and a verdict from earlier in the session no longer holds.
+pub fn start_with_pet(app: &AppHandle) {
     let Ok(plugins) = plugin_registry::list(app) else {
         return;
     };
     for plugin in plugins {
-        let persistent = plugin_registry::official_id_allowed(&plugin.manifest.id)
+        let id = &plugin.manifest.id;
+        let pet_sidecar = plugin_registry::official_id_allowed(id)
             && plugin
                 .manifest
                 .sidecar
                 .as_ref()
-                .map(|sidecar| sidecar.lifecycle == "pet")
-                .unwrap_or(false);
-        if !persistent {
+                .is_some_and(|sidecar| sidecar.lifecycle == "pet");
+        let opens_windows = plugin.manifest.autostart_declared().next().is_some();
+        if !pet_sidecar && !opens_windows {
             continue;
         }
-        match plugin_registry::check_integrity(app, &plugin.manifest.id) {
-            Ok(status) if status == "ok" => {}
-            Ok(status) => {
-                let _ = fs::write(
-                    report_path("sidecar-autostart-error.log"),
-                    format!(
-                        "{}: integrity {status}; persistent sidecar not started",
-                        plugin.manifest.id
+        let integrity = plugin_registry::check_integrity(app, id);
+        if pet_sidecar {
+            start_persistent_sidecar(app, &plugin, &integrity);
+        }
+        if !opens_windows {
+            continue;
+        }
+        // Only official plugins with clean files may open a window without the
+        // user asking for it; any other plugin still installs and opens it
+        // from the menu.
+        let windows = match &integrity {
+            Ok(status) => plugin_registry::autostart_plan(id, status, &plugin.manifest),
+            Err(error) => {
+                log_window(
+                    app,
+                    &format!("{id}: edge window autostart skipped, integrity check failed: {error}"),
+                );
+                continue;
+            }
+        };
+        if windows.is_empty() {
+            let status = integrity.as_deref().unwrap_or_default();
+            let reason = if plugin_registry::official_id_allowed(id) {
+                format!("integrity {status}")
+            } else {
+                "not an official plugin".to_string()
+            };
+            log_window(
+                app,
+                &format!("{id}: edge window autostart skipped ({reason})"),
+            );
+            continue;
+        }
+        for window in windows {
+            // Each window opens on its own thread: creating it can wait for a
+            // sidecar to come up, which must not hold back the other windows
+            // or the pet itself.
+            let thread_app = app.clone();
+            let plugin_id = plugin.manifest.id.clone();
+            let window_id = window.id.clone();
+            let label = format!("plugin-{}-{}", plugin_hash(&plugin_id), window_id);
+            let spawned = std::thread::Builder::new()
+                .name("edge-window-autostart".into())
+                .spawn(move || {
+                    wait_for_closed_window(&thread_app, &label);
+                    if let Err(error) = open_plugin_window(&thread_app, &plugin_id, &window_id) {
+                        log_window(
+                            &thread_app,
+                            &format!("window autostart failed for {plugin_id}/{window_id}: {error}"),
+                        );
+                    }
+                });
+            if spawned.is_err() {
+                log_window(
+                    app,
+                    &format!(
+                        "{}: edge window autostart thread failed for {}",
+                        plugin.manifest.id, window.id
                     ),
                 );
-                continue;
-            }
-            Err(error) => {
-                let _ = fs::write(
-                    report_path("sidecar-autostart-error.log"),
-                    format!("{}: integrity check failed: {error}", plugin.manifest.id),
-                );
-                continue;
             }
         }
-        if let Ok(Some(spec)) = sidecar_spec(app, &plugin) {
-            if let Err(error) = plugin_sidecar::ensure(app, &spec) {
-                let _ = fs::write(
-                    report_path("sidecar-autostart-error.log"),
-                    format!("{}: {error}", plugin.manifest.id),
-                );
-            }
+    }
+}
+
+/// Start a plugin's `lifecycle: pet` sidecar when its files are intact. The
+/// sidecar keeps running for the whole pet session even when no plugin window
+/// is open; a plugin that fails the check is reported and left stopped.
+fn start_persistent_sidecar(
+    app: &AppHandle,
+    plugin: &plugin_registry::InstalledPlugin,
+    integrity: &Result<String, String>,
+) {
+    let report = |message: String| {
+        let _ = fs::write(report_path("sidecar-autostart-error.log"), message);
+    };
+    match integrity {
+        Ok(status) if status == "ok" => {}
+        Ok(status) => {
+            report(format!(
+                "{}: integrity {status}; persistent sidecar not started",
+                plugin.manifest.id
+            ));
+            return;
         }
+        Err(error) => {
+            report(format!(
+                "{}: integrity check failed: {error}",
+                plugin.manifest.id
+            ));
+            return;
+        }
+    }
+    if let Ok(Some(spec)) = sidecar_spec(app, plugin) {
+        if let Err(error) = plugin_sidecar::ensure(app, &spec) {
+            report(format!("{}: {error}", plugin.manifest.id));
+        }
+    }
+}
+
+/// `prepare_replacement` asks the main thread to close a plugin's windows and
+/// returns before they are gone. A window that is still there without a
+/// session is one of those: reusing it would lose it to the pending close, so
+/// give the main thread up to two seconds to finish the close.
+fn wait_for_closed_window(app: &AppHandle, label: &str) {
+    for _ in 0..200 {
+        let has_session = app
+            .state::<PluginState>()
+            .0
+            .lock()
+            .map(|sessions| sessions.contains_key(label))
+            // Unknown state: do not wait on a guess.
+            .unwrap_or(true);
+        if app.get_webview_window(label).is_none() || has_session {
+            return;
+        }
+        std::thread::sleep(Duration::from_millis(10));
     }
 }
 
@@ -282,7 +436,7 @@ fn window_retries() -> &'static Mutex<HashMap<String, u8>> {
     RETRIES.get_or_init(|| Mutex::new(HashMap::new()))
 }
 
-fn log_window(app: &AppHandle, message: &str) {
+pub(crate) fn log_window(app: &AppHandle, message: &str) {
     if let Ok(directory) = app.path().app_local_data_dir() {
         let path = directory.join("plugin-window.log");
         if let Ok(mut file) = fs::OpenOptions::new()
@@ -484,6 +638,15 @@ pub fn open_plugin_window(
     plugin_id: &str,
     window_id: &str,
 ) -> Result<String, String> {
+    open_plugin_window_with_activation(app, plugin_id, window_id, None)
+}
+
+fn open_plugin_window_with_activation(
+    app: &AppHandle,
+    plugin_id: &str,
+    window_id: &str,
+    activation: Option<ActivationSource>,
+) -> Result<String, String> {
     let plugin = plugin_registry::resolve(app, plugin_id)?;
     let window = plugin
         .manifest
@@ -495,26 +658,43 @@ pub fn open_plugin_window(
 
     let sidecar = sidecar_spec(app, &plugin)?;
 
-    let is_popup = window.role.as_deref() == Some("popup");
+    let is_popup = window.role() == Some(plugin_registry::POPUP_ROLE);
+    let is_edge = window.is_edge();
     let placement = if is_popup {
-        Some(popup_placement(app, window.width, window.height)?)
+        // Manifest validation: only an edge window may leave `height` out.
+        let height = window.height.unwrap_or_default();
+        Some(popup_placement(app, window.width, height)?)
     } else {
         None
     };
     let label = format!("plugin-{}-{}", plugin_hash(plugin_id), window_id);
     if is_popup {
-        remember_popup_size(&label, window.width, window.height);
+        remember_popup_size(&label, window.width, window.height.unwrap_or_default());
     }
     if let Some(existing) = app.get_webview_window(&label) {
-        if let Some(place) = placement.as_ref() {
-            let _ = existing.set_size(tauri::LogicalSize::new(window.width, place.height));
-            let _ = existing.set_position(PhysicalPosition::new(place.x, place.y));
+        if is_edge {
+            // Never focused: the window may be opened by the menu, by
+            // `window.open` or on its own while the user works elsewhere.
+            if let Err(error) = crate::edge_window::reopen(&existing, window.width) {
+                log_window(
+                    app,
+                    &format!("window {label} could not be shown again: {error}"),
+                );
+            }
+        } else {
+            if let Some(place) = placement.as_ref() {
+                let _ = existing.set_size(tauri::LogicalSize::new(window.width, place.height));
+                let _ = existing.set_position(PhysicalPosition::new(place.x, place.y));
+            }
+            let _ = existing.show();
+            let _ = existing.unminimize();
+            let _ = existing.set_focus();
+            if is_popup {
+                let _ = existing.set_zoom(1.0);
+            }
         }
-        let _ = existing.show();
-        let _ = existing.unminimize();
-        let _ = existing.set_focus();
-        if is_popup {
-            let _ = existing.set_zoom(1.0);
+        if let Some(source) = activation {
+            dispatch_activation(&existing, source);
         }
         // A failed earlier creation may have left an empty WebView2 host.
         // The check replaces such a window without asking the user to close it.
@@ -570,18 +750,23 @@ pub fn open_plugin_window(
         token, plugin_id, window_id
     );
 
-    let inner_height = placement
-        .as_ref()
-        .map(|place| place.height)
-        .unwrap_or(window.height);
+    let inner_height = if let Some(place) = placement.as_ref() {
+        place.height
+    } else if is_edge {
+        // Any valid size: the window is docked to the work area before it is shown.
+        crate::edge_window::PLACEHOLDER_HEIGHT
+    } else {
+        window.height.unwrap_or_default()
+    };
+    let title = window.title.as_deref().unwrap_or(&plugin.manifest.name);
     let mut builder = WebviewWindowBuilder::new(app, &label, WebviewUrl::External(url))
-        .title(&window.title)
+        .title(title)
         .inner_size(window.width, inner_height)
         .initialization_script(&init)
         .on_navigation(move |url| {
             url.host_str() == Some("plugin.localhost") && url.path().starts_with(&prefix)
         });
-    if is_popup {
+    if is_popup || is_edge {
         builder = builder
             .decorations(false)
             .transparent(true)
@@ -591,20 +776,50 @@ pub fn open_plugin_window(
             .shadow(false)
             .visible(false);
     }
-    if !is_popup {
+    if is_edge {
+        // Shown without focus (`edge_window::change_without_activation`) and
+        // positioned by logical pixels, so the page must not be zoomable.
+        // Its size is the host's to set: maximizing or minimizing a window
+        // without a taskbar button would leave it off screen or covering the
+        // display, with no way back.
+        // `focused(false)` also reaches the webview: created with the default,
+        // WebView2 is told to take the keyboard focus the moment it is made.
+        builder = builder
+            .focusable(false)
+            .focused(false)
+            .maximizable(false)
+            .minimizable(false)
+            .zoom_hotkeys_enabled(false);
+    }
+    // An edge window is sized by the host, so minimum sizes do not apply to it.
+    if !is_popup && !is_edge {
         if let (Some(min_width), Some(min_height)) = (window.min_width, window.min_height) {
             builder = builder.min_inner_size(min_width, min_height);
         }
     }
 
+    if is_edge {
+        // The page can run its first `window.setRegions` before build()
+        // returns. Reserve the label now so that call is recognized as coming
+        // from an edge window; launch() attaches the native handle afterwards.
+        crate::edge_window::reserve(app, &label, window.width);
+    }
+
     let known_children = webview_child_pids();
     match builder.build() {
-        Ok(popup) => {
-            if let Some(place) = placement.as_ref() {
-                let _ = popup.set_position(PhysicalPosition::new(place.x, place.y));
-                let _ = popup.show();
-                let _ = popup.set_focus();
-                let _ = popup.set_zoom(1.0);
+        Ok(built) => {
+            if is_edge {
+                // Docked, click-through everywhere and on screen without focus.
+                if let Err(error) = crate::edge_window::launch(app, &built, window.width) {
+                    log_window(app, &format!("window {label} could not be docked: {error}"));
+                    discard_window(app, &label);
+                    return Err(error);
+                }
+            } else if let Some(place) = placement.as_ref() {
+                let _ = built.set_position(PhysicalPosition::new(place.x, place.y));
+                let _ = built.show();
+                let _ = built.set_focus();
+                let _ = built.set_zoom(1.0);
             }
             schedule_ready_check(
                 app.clone(),
@@ -647,12 +862,7 @@ pub fn open_plugin_window(
                 );
                 terminate_processes(&spawned);
             }
-            if let Some(window) = app.get_webview_window(&label) {
-                let _ = window.destroy();
-            }
-            if let Ok(mut sessions) = app.state::<PluginState>().0.lock() {
-                sessions.remove(&label);
-            }
+            discard_window(app, &label);
             if disconnected {
                 Err("webview_runtime_updated".into())
             } else {
@@ -662,17 +872,33 @@ pub fn open_plugin_window(
     }
 }
 
+/// Remove a plugin window that failed to open, along with its session.
+fn discard_window(app: &AppHandle, label: &str) {
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = window.destroy();
+    }
+    if let Ok(mut sessions) = app.state::<PluginState>().0.lock() {
+        sessions.remove(label);
+    }
+    // Also drops an edge window reserved before a build that failed.
+    crate::edge_window::forget(app, label);
+}
+
 #[tauri::command]
 pub async fn plugin_open_window(
     app: AppHandle,
     plugin_id: String,
     window_id: String,
+    source: Option<String>,
 ) -> Result<String, String> {
+    // Only the three explicit activation paths ask for an event. Host UI such
+    // as the plugin store may open a window without claiming it was window.open.
+    let activation = command_activation(source.as_deref())?;
     // Do not create a WebView2 window inside the IPC callback: that can leave
     // the new controller with a top-level about:blank surface (white window).
     // A blocking worker goes through Tauri's main-thread dispatch instead.
     tauri::async_runtime::spawn_blocking(move || {
-        open_plugin_window(&app, &plugin_id, &window_id)
+        open_plugin_window_with_activation(&app, &plugin_id, &window_id, activation)
     })
     .await
     .map_err(|error| error.to_string())?
@@ -690,13 +916,28 @@ pub fn plugin_install_local(app: AppHandle, zip_path: String) -> Result<PluginVi
     let staged = plugin_registry::stage_bytes(&root, &bytes)?;
     prepare_replacement(&app, &staged.manifest.id);
     let plugin = plugin_registry::commit_staged(staged, "local")?;
-    start_persistent_sidecars(&app);
+    start_with_pet(&app);
     Ok(plugin_registry::view(&plugin))
+}
+
+fn current_menu_hidden(app: &AppHandle, plugin: &plugin_registry::InstalledPlugin) -> bool {
+    app.state::<MenuVisibilityState>()
+        .hidden(&plugin.manifest.id, plugin.manifest.menu_hidden())
 }
 
 #[tauri::command]
 pub fn plugin_list(app: AppHandle) -> Result<Vec<PluginView>, String> {
-    plugin_registry::list(&app).map(|plugins| plugins.iter().map(plugin_registry::view).collect())
+    plugin_registry::list(&app).map(|plugins| {
+        plugins
+            .iter()
+            .map(|plugin| {
+                plugin_registry::view_with_menu_hidden(
+                    plugin,
+                    current_menu_hidden(&app, plugin),
+                )
+            })
+            .collect()
+    })
 }
 
 #[tauri::command]
@@ -709,7 +950,7 @@ pub fn plugin_uninstall(app: AppHandle, plugin_id: String) -> Result<(), String>
 pub fn plugin_rollback(app: AppHandle, plugin_id: String) -> Result<PluginView, String> {
     prepare_replacement(&app, &plugin_id);
     let plugin = plugin_registry::rollback(&app, &plugin_id)?;
-    start_persistent_sidecars(&app);
+    start_with_pet(&app);
     Ok(plugin_registry::view(&plugin))
 }
 
@@ -720,6 +961,17 @@ pub async fn plugin_rpc(
     method: String,
     params: Option<Value>,
 ) -> Result<Value, String> {
+    if method == "window.setRegions" {
+        // Take the per-window ordering lock before entering the blocking pool.
+        // Otherwise two concurrent calls can be applied out of order and an
+        // older region set can overwrite a newer one.
+        let _guard = crate::edge_window::region_call_guard(&window).await;
+        return tauri::async_runtime::spawn_blocking(move || {
+            plugin_rpc_blocking(window, token, method, params)
+        })
+        .await
+        .map_err(|error| error.to_string())?;
+    }
     // Sidecar calls block on reqwest; keep them off the command thread so a
     // long endpoint cannot freeze other plugin windows or the pet.
     tauri::async_runtime::spawn_blocking(move || plugin_rpc_blocking(window, token, method, params))
@@ -757,11 +1009,34 @@ fn plugin_rpc_blocking(
         })),
         "plugin.info" => {
             let plugin = plugin_registry::resolve(&window.app_handle(), &plugin_id)?;
-            serde_json::to_value(plugin_registry::view(&plugin))
-                .map_err(|error| error.to_string())
+            serde_json::to_value(plugin_registry::view_with_menu_hidden(
+                &plugin,
+                current_menu_hidden(&window.app_handle(), &plugin),
+            ))
+            .map_err(|error| error.to_string())
         }
         "window.close" => {
             window.close().map_err(|error| error.to_string())?;
+            Ok(json!({ "ok": true }))
+        }
+        "menu.setVisible" => {
+            let visible = window
+                .state::<MenuVisibilityState>()
+                .set_visible(&plugin_id, params.as_ref())?;
+            window
+                .app_handle()
+                .emit(
+                    MENU_CHANGED_EVENT,
+                    json!({ "pluginId": plugin_id, "visible": visible }),
+                )
+                .map_err(|error| error.to_string())?;
+            Ok(json!({ "ok": true }))
+        }
+        "window.setRegions" => {
+            // Where in the calling window clicks reach the page, and where it
+            // is told about the cursor. Only an edge window passes clicks
+            // through anywhere, so only one has anything to report.
+            crate::edge_window::set_regions(&window, params.as_ref())?;
             Ok(json!({ "ok": true }))
         }
         "window.open" => {
@@ -789,9 +1064,12 @@ fn plugin_rpc_blocking(
                 std::thread::sleep(std::time::Duration::from_millis(120));
                 let main_app = app.clone();
                 let _ = app.run_on_main_thread(move || {
-                    if let Err(error) =
-                        open_plugin_window(&main_app, &queued_plugin, &queued_window)
-                    {
+                    if let Err(error) = open_plugin_window_with_activation(
+                        &main_app,
+                        &queued_plugin,
+                        &queued_window,
+                        Some(ActivationSource::WindowOpen),
+                    ) {
                         let _ = fs::write(report_path("p4b-open-error.log"), error);
                     }
                 });
@@ -863,6 +1141,7 @@ pub fn has_windows_for_plugin(app: &AppHandle, plugin_id: &str) -> bool {
 /// stale label cannot keep the sidecar alive.
 pub fn prepare_replacement(app: &AppHandle, plugin_id: &str) {
     plugin_sidecar::stop(app, plugin_id);
+    app.state::<MenuVisibilityState>().remove(plugin_id);
     let prefix = format!("plugin-{}-", plugin_hash(plugin_id));
     let windows: Vec<WebviewWindow> = app
         .webview_windows()
@@ -876,6 +1155,7 @@ pub fn prepare_replacement(app: &AppHandle, plugin_id: &str) {
     if let Ok(mut sessions) = app.state::<PluginState>().0.lock() {
         sessions.retain(|label, _| !label.starts_with(&prefix));
     }
+    crate::edge_window::forget_prefix(app, &prefix);
 }
 
 pub fn protocol(app: &AppHandle, request: http::Request<Vec<u8>>) -> http::Response<Vec<u8>> {
@@ -1128,7 +1408,34 @@ pub fn open_todo_management_if_requested(app: &AppHandle) {
 
 #[cfg(test)]
 mod tests {
-    use super::is_webview_disconnected;
+    use super::{activation_script, command_activation, is_webview_disconnected, ActivationSource};
+
+    #[test]
+    fn activation_sources_are_explicit_and_events_carry_the_source() {
+        assert_eq!(ActivationSource::parse("menu"), Ok(ActivationSource::Menu));
+        assert_eq!(
+            ActivationSource::parse("settings"),
+            Ok(ActivationSource::Settings)
+        );
+        assert_eq!(
+            ActivationSource::parse("window.open"),
+            Ok(ActivationSource::WindowOpen)
+        );
+        assert!(ActivationSource::parse("plugin").is_err());
+        assert_eq!(command_activation(None), Ok(None));
+        assert_eq!(command_activation(Some("menu")), Ok(Some(ActivationSource::Menu)));
+        assert!(command_activation(Some("store")).is_err());
+
+        for (source, expected) in [
+            (ActivationSource::Menu, "menu"),
+            (ActivationSource::Settings, "settings"),
+            (ActivationSource::WindowOpen, "window.open"),
+        ] {
+            let script = activation_script(source).unwrap();
+            assert!(script.contains("new CustomEvent(\"pluginactivate\""));
+            assert!(script.contains(&format!("{{\"source\":\"{expected}\"}}")));
+        }
+    }
 
     #[test]
     fn detects_disconnected_webview_errors() {

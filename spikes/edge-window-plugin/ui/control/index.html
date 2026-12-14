@@ -1,0 +1,24 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>贴边窗口探针 · 控制台</title>
+    <link rel="stylesheet" href="control.css" />
+  </head>
+  <body>
+    <main>
+      <h1>贴边窗口探针 · 控制台</h1>
+      <p class="hint">
+        先在输入框里点一下，再点按钮。宿主打开贴边窗口（或把它重新贴边）之后，这个窗口必须仍是活动窗口：
+        下面的「窗口活动」保持「是」，「失焦事件」保持 0 次。点按钮后键盘焦点落在按钮上，点回输入框即可继续打字。
+        这一步不经过桌宠，所以读数只反映贴边窗口的行为。
+      </p>
+      <input id="typing" type="text" placeholder="先点这里，点完按钮后可以继续输入" autocomplete="off" />
+      <button id="open" type="button">打开贴边窗口 / 重新贴边（window.open rail）</button>
+      <button id="regions" type="button">从普通窗口调 window.setRegions（应被拒绝）</button>
+      <pre id="out"></pre>
+    </main>
+    <script src="main.js"></script>
+  </body>
+</html>

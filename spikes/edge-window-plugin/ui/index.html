@@ -1,0 +1,41 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>贴边窗口探针</title>
+    <link rel="stylesheet" href="style.css" />
+  </head>
+  <body>
+    <!-- 窗口四条边上的记号：左边一条竖线、顶边一条横线、左下角一段底线。
+         竖线应从屏幕顶边一直画到任务栏上沿；横线左端距屏幕右边正好是清单 width。 -->
+    <div class="mark mark-left" aria-hidden="true"></div>
+    <div class="mark mark-top" aria-hidden="true"></div>
+    <div class="mark mark-bottom" aria-hidden="true"></div>
+
+    <!-- 右上角悬停矩形：只上报到 hover。宿主报告光标在里面时虚线框亮起；这里的点击仍然落到下层窗口。 -->
+    <div id="hover-zone" class="hover-zone" aria-hidden="true"></div>
+
+    <section class="panel" aria-live="polite">
+      <h1>贴边窗口探针</h1>
+      <p class="hint">
+        这块面板不在任何交互区域里：点它，点击应落到下面的窗口。
+        面板上的数字用来对照宿主的行为，见仓库 <code>spikes/edge-window-plugin/README.md</code>。
+      </p>
+      <pre id="out">starting…</pre>
+    </section>
+
+    <!-- 交互矩形：整块上报到 interactive。光标在这里面时窗口才接收鼠标。 -->
+    <section id="pad" class="pad">
+      <p>交互矩形：光标在这里面时才收得到鼠标</p>
+      <button id="press" type="button">点我 / 按住我拖出这块区域</button>
+      <div class="pad-tools">
+        <button id="bad-negative" type="button">负宽度（应被拒绝）</button>
+        <button id="bad-missing" type="button">缺字段（应被拒绝）</button>
+        <button id="report-again" type="button">重新上报</button>
+      </div>
+    </section>
+
+    <script src="main.js"></script>
+  </body>
+</html>

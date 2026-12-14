@@ -1,6 +1,7 @@
-# Plugin ids allowed to declare sidecar.lifecycle=pet.
+# Plugin ids allowed to declare sidecar.lifecycle=pet or an edge window with
+# autostart=true.
 #
 # This is a permission list, not a source check: a plugin must also pass the
-# file-manifest integrity check before its sidecar may auto-start. Keep one id
-# per line; comments and blank lines are ignored.
+# file-manifest integrity check before its sidecar or its window may auto-start.
+# Keep one id per line; comments and blank lines are ignored.
 com.desktopcompanion.todo

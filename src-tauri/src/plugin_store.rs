@@ -5,6 +5,11 @@
 //! request, so shipping a new zip + sig does not require rebuilding the host.
 //! A missing signature only removes the "official" privilege; local zip
 //! installation keeps working.
+//!
+//! The directory may keep several signed versions of the same plugin after an
+//! update. The catalog exposes exactly one position per plugin id (the newest
+//! package), so updating never leaves the previous version behind as a second
+//! store card.
 
 use crate::plugin_registry::{self, PluginManifest, PluginView};
 use crate::plugin_signature;
@@ -141,6 +146,12 @@ fn permission_labels(manifest: &PluginManifest) -> Vec<String> {
     if !manifest.contributes.settings.is_empty() {
         labels.push(format!("设置页 {} 行", manifest.contributes.settings.len()));
     }
+    // A window that opens by itself is something the user should know before
+    // confirming the install, not discover at the next pet start.
+    let autostart_windows = manifest.autostart_declared().count();
+    if autostart_windows > 0 {
+        labels.push(format!("{autostart_windows} 个随桌宠自动打开的窗口"));
+    }
     if manifest
         .contributes
         .menu
@@ -151,6 +162,40 @@ fn permission_labels(manifest: &PluginManifest) -> Vec<String> {
         labels.push("菜单项".to_string());
     }
     labels
+}
+
+fn version_is_newer(candidate: &str, current: &str) -> bool {
+    match (
+        semver::Version::parse(candidate),
+        semver::Version::parse(current),
+    ) {
+        (Ok(candidate), Ok(current)) => candidate > current,
+        // Manifest validation already requires normalized semver; a package
+        // that still fails to parse never beats one that parses.
+        (Ok(_), Err(_)) => true,
+        _ => false,
+    }
+}
+
+/// Collapse the scanned packages to one entry per plugin id, keeping the
+/// newest version. Packages older than what is installed are dropped instead
+/// of surfacing as a "cannot install" card for a version the user has already
+/// moved past.
+fn newest_entries(mut entries: Vec<StoreEntry>) -> Vec<StoreEntry> {
+    entries.sort_by(|a, b| a.id.cmp(&b.id));
+    let mut kept: Vec<StoreEntry> = Vec::with_capacity(entries.len());
+    for entry in entries {
+        match kept.last_mut() {
+            Some(current) if current.id == entry.id => {
+                if version_is_newer(&entry.version, &current.version) {
+                    *current = entry;
+                }
+            }
+            _ => kept.push(entry),
+        }
+    }
+    kept.retain(|entry| entry.action != "downgrade");
+    kept
 }
 
 fn scan_dir(verify: impl Fn(&[u8], &str) -> bool, dir: &Path, installed: &[PluginView]) -> StoreCatalog {
@@ -252,6 +297,7 @@ fn scan_dir(verify: impl Fn(&[u8], &str) -> bool, dir: &Path, installed: &[Plugi
             installed_version: installed_plugin.map(|plugin| plugin.version.clone()),
         });
     }
+    catalog.entries = newest_entries(catalog.entries);
     catalog.entries.sort_by(|a, b| a.name.cmp(&b.name).then(a.id.cmp(&b.id)));
     catalog
 }
@@ -296,7 +342,7 @@ pub fn plugin_store_install(app: AppHandle, zip_path: String) -> Result<PluginVi
     let staged = plugin_registry::stage_bytes(&root, &bytes)?;
     crate::plugin_host::prepare_replacement(&app, &staged.manifest.id);
     let installed = plugin_registry::commit_staged(staged, "official")?;
-    crate::plugin_host::start_persistent_sidecars(&app);
+    crate::plugin_host::start_with_pet(&app);
     Ok(plugin_registry::view(&installed))
 }
 
@@ -307,6 +353,15 @@ mod tests {
     use zip::write::SimpleFileOptions;
 
     fn plugin_zip(id: &str, version: &str) -> Vec<u8> {
+        zip_with_windows(
+            id,
+            version,
+            r#"[{"id":"main","title":"示例","width":400,"height":300}]"#,
+        )
+    }
+
+    /// A package with the given `contributes.windows` JSON.
+    fn zip_with_windows(id: &str, version: &str, windows: &str) -> Vec<u8> {
         let mut buffer = std::io::Cursor::new(Vec::new());
         {
             let mut writer = zip::ZipWriter::new(&mut buffer);
@@ -315,7 +370,7 @@ mod tests {
             writer
                 .write_all(
                     format!(
-                        r#"{{"schemaVersion":1,"id":"{id}","name":"示例","version":"{version}","engines":{{"pet":">=0.1.0, <0.2.0","api":1}},"entry":{{"ui":"ui/index.html"}},"contributes":{{"windows":[{{"id":"main","title":"示例","width":400,"height":300}}]}}}}"#
+                        r#"{{"schemaVersion":1,"id":"{id}","name":"示例","version":"{version}","engines":{{"pet":">=0.1.0, <0.2.0","api":1}},"entry":{{"ui":"ui/index.html"}},"contributes":{{"windows":{windows}}}}}"#
                     )
                     .as_bytes(),
                 )
@@ -340,6 +395,7 @@ mod tests {
             has_sidecar: false,
             menu_label: String::new(),
             menu_order: 100,
+            menu_hidden: false,
             menu_icon: None,
             default_window: Some("main".into()),
             menu_window: None,
@@ -397,6 +453,40 @@ mod tests {
     }
 
     #[test]
+    fn keeps_only_the_newest_version_of_a_plugin() {
+        let dir = tempfile::tempdir().unwrap();
+        for version in ["0.1.1", "0.1.2", "0.1.3"] {
+            fs::write(
+                dir.path().join(format!("alpha-{version}.zip")),
+                plugin_zip("com.example.alpha", version),
+            )
+            .unwrap();
+            fs::write(dir.path().join(format!("alpha-{version}.sig")), "00".repeat(64)).unwrap();
+        }
+        let installed = vec![installed("com.example.alpha", "0.1.2", "ok")];
+        let catalog = scan_dir(|_, _| true, dir.path(), &installed);
+        assert_eq!(catalog.entries.len(), 1);
+        let entry = &catalog.entries[0];
+        assert_eq!(entry.version, "0.1.3");
+        assert_eq!(entry.action, "update");
+        assert_eq!(entry.installed_version.as_deref(), Some("0.1.2"));
+    }
+
+    #[test]
+    fn hides_packages_older_than_the_installed_version() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("alpha-0.1.2.zip"),
+            plugin_zip("com.example.alpha", "0.1.2"),
+        )
+        .unwrap();
+        fs::write(dir.path().join("alpha-0.1.2.sig"), "00".repeat(64)).unwrap();
+        let installed = vec![installed("com.example.alpha", "0.1.3", "ok")];
+        let catalog = scan_dir(|_, _| true, dir.path(), &installed);
+        assert!(catalog.entries.is_empty());
+    }
+
+    #[test]
     fn bad_zip_is_reported_as_problem_not_an_entry() {
         let dir = tempfile::tempdir().unwrap();
         fs::write(dir.path().join("broken-0.1.0.zip"), b"not a zip").unwrap();
@@ -411,5 +501,48 @@ mod tests {
         let dir = tempfile::tempdir().unwrap();
         let catalog = scan_dir(|_, _| true, &dir.path().join("nope"), &[]);
         assert!(catalog.error.is_some());
+    }
+
+    /// A window that opens by itself is shown as a capability before the user
+    /// confirms an install; ordinary windows and edge windows without
+    /// `autostart: true` do not add the label.
+    #[test]
+    fn autostart_windows_are_listed_as_a_capability() {
+        let dir = tempfile::tempdir().unwrap();
+        fs::write(
+            dir.path().join("edge-0.1.0.zip"),
+            zip_with_windows(
+                "com.example.edge",
+                "0.1.0",
+                r#"[{"id":"rail","role":"edge","autostart":true,"width":480},
+                    {"id":"main","title":"示例","width":400,"height":300},
+                    {"id":"quiet","role":"edge","autostart":false,"width":100}]"#,
+            ),
+        )
+        .unwrap();
+        fs::write(dir.path().join("edge-0.1.0.sig"), "00".repeat(64)).unwrap();
+        fs::write(dir.path().join("plain-0.1.0.zip"), plugin_zip("com.example.plain", "0.1.0")).unwrap();
+        fs::write(dir.path().join("plain-0.1.0.sig"), "00".repeat(64)).unwrap();
+
+        let catalog = scan_dir(|_, _| true, dir.path(), &[]);
+        let edge = catalog
+            .entries
+            .iter()
+            .find(|entry| entry.id == "com.example.edge")
+            .unwrap();
+        assert!(edge
+            .permissions
+            .contains(&"1 个随桌宠自动打开的窗口".to_string()));
+        // 贴边窗口和普通窗口一样计入窗口数。
+        assert!(edge.permissions.contains(&"3 个窗口".to_string()));
+        let plain = catalog
+            .entries
+            .iter()
+            .find(|entry| entry.id == "com.example.plain")
+            .unwrap();
+        assert!(!plain
+            .permissions
+            .iter()
+            .any(|label| label.contains("自动打开")));
     }
 }

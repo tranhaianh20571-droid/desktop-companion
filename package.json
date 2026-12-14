@@ -1,6 +1,6 @@
 {
   "name": "desktop-companion",
-  "version": "0.1.0",
+  "version": "0.1.2",
   "private": true,
   "type": "module",
   "description": "桌面伙伴 P0：透明置顶桌宠底座（Tauri + React）",

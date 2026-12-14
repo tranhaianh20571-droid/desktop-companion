@@ -2,6 +2,7 @@
 // The pet menu and the plugin manager both go through this module.
 
 import { invoke } from '@tauri-apps/api/core'
+import { listen, type UnlistenFn } from '@tauri-apps/api/event'
 
 /** 插件贡献到桌宠设置浮层的一行：点击打开该插件的一个窗口。 */
 export interface PluginSettingsEntry {
@@ -27,6 +28,8 @@ export interface PluginInfo {
   hasSidecar: boolean
   menuLabel: string
   menuOrder: number
+  /** 当前运行时显隐；清单里的 `menu.hidden` 是宿主启动时的默认值。 */
+  menuHidden?: boolean
   /** 插件自带菜单图标的 data URL；没提供时为 null，前端用默认图标。 */
   menuIcon: string | null
   defaultWindow: string | null
@@ -69,10 +72,23 @@ export interface StoreCatalog {
   entries: StoreEntry[]
 }
 
+export type PluginOpenSource = 'menu' | 'settings' | 'window.open'
+
+export interface PluginMenuChange {
+  pluginId: string
+  visible: boolean
+}
+
 export const pluginApi = {
   list: () => invoke<PluginInfo[]>('plugin_list'),
-  open: (pluginId: string, windowId: string) =>
-    invoke<string>('plugin_open_window', { pluginId, windowId }),
+  open: (pluginId: string, windowId: string, source?: PluginOpenSource) =>
+    invoke<string>('plugin_open_window', {
+      pluginId,
+      windowId,
+      ...(source ? { source } : {}),
+    }),
+  onMenuChanged: (callback: (change: PluginMenuChange) => void): Promise<UnlistenFn> =>
+    listen<PluginMenuChange>('plugin-menu-changed', (event) => callback(event.payload)),
   installLocal: (zipPath: string) =>
     invoke<PluginInfo>('plugin_install_local', { zipPath }),
   uninstall: (pluginId: string) => invoke<void>('plugin_uninstall', { pluginId }),

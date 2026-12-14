@@ -22,6 +22,24 @@ const todoEntry = {
   installedVersion: null,
 }
 
+const installedTodo = {
+  id: 'com.desktopcompanion.todo',
+  name: '待办',
+  version: '0.4.0',
+  source: 'official',
+  integrity: 'ok',
+  installedAt: 0,
+  entryUi: 'ui/index.html',
+  windowIds: ['popup', 'management'],
+  hasSidecar: true,
+  menuLabel: '种下藤蔓',
+  menuOrder: 10,
+  menuIcon: null,
+  settingsEntries: [],
+  defaultWindow: 'popup',
+  compatible: true,
+}
+
 vi.mock('@/shell/pluginApi', () => ({
   pluginApi: {
     list: vi.fn(async () => []),
@@ -35,17 +53,20 @@ vi.mock('@/shell/pluginApi', () => ({
   },
 }))
 
-afterEach(() => { cleanup(); vi.clearAllMocks() })
+afterEach(() => {
+  cleanup()
+  vi.clearAllMocks()
+})
 
 describe('插件商店', () => {
   it('官方包安装需要先确认，再把 zip 路径交给宿主', async () => {
     render(<PluginStoreView />)
     fireEvent.click(await screen.findByRole('tab', { name: /插件商店/ }))
     await screen.findByText('待办')
-    expect(screen.getByText('签名已验证')).toBeTruthy()
-    fireEvent.click(await screen.findByRole('button', { name: '安装' }))
+    expect(screen.getByText('官方签名')).toBeTruthy()
+    fireEvent.click(await screen.findByRole('button', { name: /安装 v0\.4\.0/ }))
     expect(pluginApi.installOfficial).not.toHaveBeenCalled()
-    fireEvent.click(screen.getByRole('button', { name: '确认安装并读取包内清单' }))
+    fireEvent.click(screen.getByRole('button', { name: '确认安装' }))
     await waitFor(() => expect(pluginApi.installOfficial).toHaveBeenCalledWith('C:\\plugins\\todo-0.4.0.zip'))
   })
 
@@ -76,35 +97,36 @@ describe('插件商店', () => {
     expect(screen.getByText('没有可安装的插件')).toBeTruthy()
     const input = screen.getByLabelText('本地插件 zip 路径')
     fireEvent.change(input, { target: { value: 'C:\\tmp\\plugin.zip' } })
-    fireEvent.click(screen.getByRole('button', { name: '安装 zip' }))
+    fireEvent.click(screen.getByRole('button', { name: '安装' }))
     await waitFor(() => expect(pluginApi.installLocal).toHaveBeenCalledWith('C:\\tmp\\plugin.zip'))
   })
 
   it('已安装插件显示打开和卸载，卸载需要二次确认', async () => {
-    vi.mocked(pluginApi.list).mockResolvedValue([{
-      id: 'com.desktopcompanion.todo', name: '待办', version: '0.4.0', source: 'official', integrity: 'ok',
-      installedAt: 0, entryUi: 'ui/index.html', windowIds: ['popup', 'management'],
-      hasSidecar: true, menuLabel: '待办', menuOrder: 10, menuIcon: null, settingsEntries: [], defaultWindow: 'popup', compatible: true,
-    }])
+    vi.mocked(pluginApi.list).mockResolvedValue([installedTodo])
     render(<PluginStoreView />)
-    await screen.findByText('官方收录')
+    await screen.findByText('官方签名')
     fireEvent.click(screen.getByRole('button', { name: '打开' }))
     await waitFor(() => expect(pluginApi.open).toHaveBeenCalledWith('com.desktopcompanion.todo', 'popup'))
-    const remove = screen.getByRole('button', { name: '卸载' })
-    fireEvent.click(remove)
-    expect(pluginApi.uninstall).not.toHaveBeenCalled()
-    fireEvent.click(screen.getByRole('button', { name: '再点一次确认卸载' }))
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /卸载插件/ }))
+    fireEvent.click(screen.getByRole('button', { name: '卸载' }))
     await waitFor(() => expect(pluginApi.uninstall).toHaveBeenCalledWith('com.desktopcompanion.todo'))
   })
 
+  it('已安装卡片使用清单名称，不把菜单动作文案当成插件名', async () => {
+    vi.mocked(pluginApi.list).mockResolvedValue([installedTodo])
+    render(<PluginStoreView />)
+    expect(await screen.findByRole('heading', { name: '待办' })).toBeTruthy()
+    expect(screen.queryByRole('heading', { name: '种下藤蔓' })).toBeNull()
+    expect(screen.getByRole('button', { name: '查看 待办 的包详情' })).toBeTruthy()
+  })
+
   it('文件被修改时显示重装提示，商店给出修复入口', async () => {
-    vi.mocked(pluginApi.list).mockResolvedValue([{
-      id: 'com.desktopcompanion.todo', name: '待办', version: '0.4.0', source: 'official', integrity: 'modified',
-      installedAt: 0, entryUi: 'ui/index.html', windowIds: ['popup'], hasSidecar: true,
-      menuLabel: '待办', menuOrder: 10, menuIcon: null, settingsEntries: [], defaultWindow: 'popup', compatible: true,
-    }])
+    vi.mocked(pluginApi.list).mockResolvedValue([{ ...installedTodo, integrity: 'modified' }])
     vi.mocked(pluginApi.catalog).mockResolvedValueOnce({
-      directory: 'C:\\app\\official', error: null, problems: [],
+      directory: 'C:\\app\\official',
+      error: null,
+      problems: [],
       entries: [{ ...todoEntry, action: 'repair', installable: true, installedVersion: '0.4.0' }],
     })
     render(<PluginStoreView />)
@@ -115,7 +137,9 @@ describe('插件商店', () => {
 
   it('已安装更高版本时不允许降级', async () => {
     vi.mocked(pluginApi.catalog).mockResolvedValueOnce({
-      directory: 'C:\\app\\official', error: null, problems: [],
+      directory: 'C:\\app\\official',
+      error: null,
+      problems: [],
       entries: [{ ...todoEntry, action: 'downgrade', installable: false, reason: '已安装更高版本 v0.5.0', installedVersion: '0.5.0' }],
     })
     render(<PluginStoreView />)
@@ -126,16 +150,16 @@ describe('插件商店', () => {
 
   it('旧版本保留时可回滚', async () => {
     vi.mocked(pluginApi.list).mockResolvedValue([{
-      id: 'com.desktopcompanion.todo', name: '待办', version: '0.3.0', source: 'local', integrity: 'ok',
-      installedAt: 0, entryUi: 'ui/index.html', windowIds: ['popup', 'management'],
-      hasSidecar: true, menuLabel: '待办', menuOrder: 10, menuIcon: null, settingsEntries: [], defaultWindow: 'popup', compatible: true,
+      ...installedTodo,
+      version: '0.3.0',
+      source: 'local',
       previousVersion: '0.4.0',
     }])
     render(<PluginStoreView />)
-    await screen.findByText('本地安装 · 未验证')
-    const rollback = screen.getByRole('button', { name: '回滚到 v0.4.0' })
-    fireEvent.click(rollback)
-    fireEvent.click(screen.getByRole('button', { name: '确认回滚到 v0.4.0' }))
+    await screen.findByText('本地安装')
+    fireEvent.click(screen.getByRole('button', { name: '更多操作' }))
+    fireEvent.click(screen.getByRole('menuitem', { name: /回滚到 v0\.4\.0/ }))
+    fireEvent.click(screen.getByRole('button', { name: '回滚' }))
     await waitFor(() => expect(pluginApi.rollback).toHaveBeenCalledWith('com.desktopcompanion.todo'))
   })
 })

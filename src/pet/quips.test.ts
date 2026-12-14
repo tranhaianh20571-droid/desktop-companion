@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest'
-import { QUIPS, pickQuip } from './quips'
+import { QUIPS, pickQuip, pickThemedQuip } from './quips'
 
 describe('台词池（草案 §7.4：不连续重复）', () => {
   it('上一条存在时，取到的台词不等于上一条', () => {
@@ -29,6 +29,13 @@ describe('台词池（草案 §7.4：不连续重复）', () => {
       expect(pickQuip('daily', '唯一一句')).toBe('唯一一句')
     } finally {
       QUIPS.daily = original
+    }
+  })
+
+  it('带主题取词：返回的主题与台词所在的池一致', () => {
+    for (let i = 0; i < 40; i++) {
+      const { theme, text } = pickThemedQuip('all')
+      expect(QUIPS[theme]).toContain(text)
     }
   })
 })

@@ -1,5 +1,5 @@
 import { useEffect, useRef, type ReactNode } from 'react'
-import whaleSprite from '@/pet/sprites/whale.png'
+import petMark from '@/pet/sprites/lanternfish/mark.png'
 
 /** 菜单行图标：宿主自带的线性 SVG，或插件包里的图片（data URL）。 */
 export type MenuIcon = { kind: 'svg'; node: ReactNode } | { kind: 'image'; src: string; alt: string }
@@ -14,7 +14,7 @@ export interface MenuItem {
 }
 interface Props { x: number; y: number; items: MenuItem[]; openedWithKeyboard: boolean; onDismiss: () => void }
 
-// 右键菜单：只放少量主入口。右键小鲸鱼打开，再右键小鲸鱼或按 Esc 收起。
+// 右键菜单：只放少量主入口。右键小灯笼鱼打开，再右键小灯笼鱼或按 Esc 收起。
 export function RightClickMenu({ x, y, items, openedWithKeyboard, onDismiss }: Props) {
   const menu = useRef<HTMLDivElement>(null)
   useEffect(() => {
@@ -57,8 +57,8 @@ export function RightClickMenu({ x, y, items, openedWithKeyboard, onDismiss }: P
         else if (event.key === 'End') { event.preventDefault(); focusItem(buttons.length - 1) }
       }}>
       <div className="ctx-menu__head" aria-hidden="true">
-        <span className="ctx-menu__avatar"><img src={whaleSprite} alt="" draggable={false} /></span>
-        <span className="ctx-menu__name">小鲸鱼</span>
+        <span className="ctx-menu__avatar"><img src={petMark} alt="" draggable={false} /></span>
+        <span className="ctx-menu__name">小灯笼鱼</span>
       </div>
       <div className="ctx-menu__divider" aria-hidden="true" />
       <div className="ctx-menu__items">

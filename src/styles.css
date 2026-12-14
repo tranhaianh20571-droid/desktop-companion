@@ -18,10 +18,14 @@ button:focus-visible, [tabindex]:focus-visible, input:focus-visible { outline: 2
 input { caret-color: var(--accent); }
 .pet-root { position: relative; overflow: hidden; }
 .pet-dock { position: absolute; width: 128px; height: 128px; overflow: hidden; }
-/* 鲸鱼留出四周边距：浮动位移和水花、尾鳍都在 128px 窗口内，不会被窗口边缘切掉。 */
-.pet-body { position: absolute; inset: 12px 8px; cursor: grab; touch-action: none; user-select: none; animation: whale-float 4.2s ease-in-out infinite; }
+/* 四周留边距：浮动位移、灯的光晕和尾鳍都在 128px 窗口内，不会被窗口边缘切掉。 */
+.pet-body { position: absolute; inset: 12px 8px; cursor: grab; touch-action: none; user-select: none; animation: pet-float 4.2s ease-in-out infinite; }
 .pet-body:active { cursor: grabbing; }
-.pet-sprite { display: block; width: 100%; height: 100%; object-fit: contain; object-position: center; pointer-events: none; -webkit-user-drag: none; }
+/* 正方形画框：光晕按图内百分比定位，必须和图片同框。 */
+.pet-art { position: absolute; top: 0; left: 50%; height: 100%; aspect-ratio: 1; transform: translateX(-50%); pointer-events: none; }
+.pet-sprite { position: relative; z-index: 1; display: block; width: 100%; height: 100%; object-fit: contain; object-position: center; pointer-events: none; -webkit-user-drag: none; }
+/* 灯的光晕：半径约 24px、可见部分约 17px，按各表情的灯位计算都落在 .pet-body 的内缩范围内。 */
+.pet-lure { position: absolute; width: 46%; aspect-ratio: 1; border-radius: 50%; transform: translate(-50%, -50%); background: radial-gradient(circle, rgba(255, 214, 120, .85) 0%, rgba(255, 190, 70, .45) 34%, rgba(255, 180, 60, 0) 72%); filter: blur(5px); pointer-events: none; transition: left .3s ease, top .3s ease, opacity .4s ease; animation: pet-lure 3.6s ease-in-out infinite; }
 .pet-body:hover .pet-sprite { filter: brightness(1.04); }
 .pet-bubble { position: absolute; left: 0; top: 0; max-width: 128px; padding: 5px 8px; border-radius: 8px; background: var(--surface); font-size: 12px; z-index: 4; }
 /* 桌宠蓝色系只作用于自己的浮层，不覆盖群务台/待办浮层的暖色变量。 */
@@ -181,8 +185,9 @@ input { caret-color: var(--accent); }
 .example-panel__actions { display: flex; gap: 8px; }
 .example-panel__hint { font-size: 12px; white-space: pre-wrap; }
 .panel-toast { position: absolute; bottom: 12px; left: 12px; right: 12px; padding: 9px; background: #3b3128; color: white; border-radius: 8px; font-size: 13px; }
-@keyframes whale-float { 0%,100% { transform: translateY(3px); } 50% { transform: translateY(-3px); } }
-@media (prefers-reduced-motion: reduce) { .pet-body { animation: none; } }
+@keyframes pet-float { 0%,100% { transform: translateY(3px); } 50% { transform: translateY(-3px); } }
+@keyframes pet-lure { 0%,100% { transform: translate(-50%, -50%) scale(.9); } 50% { transform: translate(-50%, -50%) scale(1.1); } }
+@media (prefers-reduced-motion: reduce) { .pet-body, .pet-lure { animation: none; } .pet-lure { transition: none; } }
 
 /* ══ 毛玻璃主题 · 桌宠浮层（菜单 / 设置 / 面板） ═════════
    透明窗上的 CSS 只能做奶白磨砂近似，不能模糊桌面。 */

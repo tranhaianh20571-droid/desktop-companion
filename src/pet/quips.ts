@@ -33,11 +33,14 @@ const ALL_THEMES = Object.keys(QUIPS) as QuipTheme[]
 
 /** 不连续重复：给定上一条，从池中排除后随机取一条。 */
 export function pickQuip(theme: QuipTheme | 'all', previous?: string): string {
-  const pool =
-    theme === 'all'
-      ? ALL_THEMES.flatMap((t) => QUIPS[t])
-      : QUIPS[theme] ?? QUIPS.daily
-  const candidates = pool.length > 1 && previous ? pool.filter((q) => q !== previous) : pool
+  return pickThemedQuip(theme, previous).text
+}
+
+/** 同 pickQuip，但同时返回这句台词所属的主题，桌宠据此换表情。 */
+export function pickThemedQuip(theme: QuipTheme | 'all', previous?: string): { theme: QuipTheme; text: string } {
+  const themes = theme === 'all' ? ALL_THEMES : [QUIPS[theme] ? theme : 'daily' as const]
+  const pool = themes.flatMap((t) => QUIPS[t].map((text) => ({ theme: t, text })))
+  const candidates = pool.length > 1 && previous ? pool.filter((q) => q.text !== previous) : pool
   const source = candidates.length ? candidates : pool
   return source[Math.floor(Math.random() * source.length)]
 }

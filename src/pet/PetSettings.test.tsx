@@ -30,8 +30,8 @@ describe('设置窗口', () => {
     renderSettings()
     expect(screen.queryByRole('button', { name: /模型/ })).toBeNull()
     expect(buttonTexts()).toEqual(['关闭设置', '退出桌宠'])
-    expect(screen.getByTitle('开启后小鲸鱼固定在桌面，不能拖动')).toBeTruthy()
-    expect(screen.getByTitle('关闭后左键点击小鲸鱼不说话')).toBeTruthy()
+    expect(screen.getByTitle('开启后小灯笼鱼固定在桌面，不能拖动')).toBeTruthy()
+    expect(screen.getByTitle('关闭后左键点击小灯笼鱼不说话')).toBeTruthy()
   })
 
   it('插件贡献的行显示自带图标和文字，点击调用该行的打开回调', () => {
