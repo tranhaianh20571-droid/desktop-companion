@@ -341,7 +341,7 @@ pub fn plugin_store_install(app: AppHandle, zip_path: String) -> Result<PluginVi
     // leaves the installed version and its open windows untouched.
     let staged = plugin_registry::stage_bytes(&root, &bytes)?;
     crate::plugin_host::prepare_replacement(&app, &staged.manifest.id);
-    let installed = plugin_registry::commit_staged(staged, "official")?;
+    let installed = plugin_registry::commit_staged_for_app(staged, "official", &app)?;
     crate::plugin_host::start_with_pet(&app);
     Ok(plugin_registry::view(&installed))
 }

@@ -301,7 +301,6 @@ pub fn start_with_pet(app: &AppHandle) {
     let Ok(plugins) = plugin_registry::list(app) else {
         return;
     };
-    plugin_registry::prune_all_versions(app);
     for plugin in plugins {
         let id = &plugin.manifest.id;
         let pet_sidecar = plugin_registry::official_id_allowed(id)
@@ -918,7 +917,7 @@ pub fn plugin_install_local(app: AppHandle, zip_path: String) -> Result<PluginVi
     // Validate and unpack before stopping anything that is already running.
     let staged = plugin_registry::stage_bytes(&root, &bytes)?;
     prepare_replacement(&app, &staged.manifest.id);
-    let plugin = plugin_registry::commit_staged(staged, "local")?;
+    let plugin = plugin_registry::commit_staged_for_app(staged, "local", &app)?;
     start_with_pet(&app);
     Ok(plugin_registry::view(&plugin))
 }

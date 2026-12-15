@@ -284,15 +284,29 @@ fn register(app: &AppHandle, window: &WebviewWindow, logical_width: f64) {
     if start {
         start_watcher(app);
     }
+    // A running cursor loop may have been idle or waiting for the native
+    // handle; let it look at the newly attached window right away.
+    notify_cursor_wake();
 }
 
 pub fn forget(app: &AppHandle, label: &str) {
-    registry(app).remove(label);
+    let removed = registry(app).remove(label).is_some();
+    if removed {
+        notify_cursor_wake();
+    }
 }
 
 /// Drop every edge window whose label starts with `prefix`.
 pub fn forget_prefix(app: &AppHandle, prefix: &str) {
-    registry(app).retain(|label, _| !label.starts_with(prefix));
+    let removed = {
+        let mut windows = registry(app);
+        let before = windows.len();
+        windows.retain(|label, _| !label.starts_with(prefix));
+        windows.len() != before
+    };
+    if removed {
+        notify_cursor_wake();
+    }
 }
 
 /// A window reported a new display scale. Returns false when it is not an edge
@@ -334,6 +348,7 @@ fn reveal_docked(
     if let Some(entry) = registry(app).get_mut(window.label()) {
         entry.established = Established::default();
     }
+    notify_cursor_wake();
     align_webview_scale(window, scale);
     Ok(())
 }
@@ -490,9 +505,8 @@ fn needs_cursor(window: &EdgeWindow) -> bool {
     window
         .regions
         .as_ref()
-        .is_some_and(|regions| !regions.interactive.is_empty() || !regions.hover.is_empty())
-        || !window.established.inside.is_empty()
-        || !window.established.click_through
+        .is_some_and(|regions| !regions.hover.is_empty())
+        || wants_fast_cursor_poll(window)
 }
 
 /// Whether this window still needs the fast cursor poll: it has interactive
@@ -545,11 +559,19 @@ pub fn set_regions(window: &WebviewWindow, params: Option<&Value>) -> Result<(),
         // Read while the registry is locked: the cursor loop decides whether to
         // stop under the same lock, so it cannot miss these regions.
         if !windows.values().any(needs_cursor) {
-            // Nothing to watch. If a loop is already running it will stop on
-            // its next pass; if not, do not start an empty one.
+            // Nothing to watch. Wake a running loop so it stops promptly; if
+            // not, do not start an empty one.
+            notify_cursor_wake();
             return Ok(());
         }
-        !POLLING.swap(true, Ordering::AcqRel)
+        let start = !POLLING.swap(true, Ordering::AcqRel);
+        if !start {
+            // An idle loop may be sleeping on the long interval: wake it so a
+            // newly reported interactive region switches back to fast polling
+            // immediately instead of waiting for the next idle tick.
+            notify_cursor_wake();
+        }
+        start
     };
     if start {
         start_cursor_watcher(app);
@@ -570,16 +592,48 @@ const CURSOR_IDLE_POLL: Duration = Duration::from_millis(120);
 
 static POLLING: AtomicBool = AtomicBool::new(false);
 
+/// Wake-up channel of the cursor watcher; empty while no cursor watcher runs.
+static CURSOR_WAKE: OnceLock<Mutex<Option<Sender<()>>>> = OnceLock::new();
+
+fn cursor_wake_channel() -> &'static Mutex<Option<Sender<()>>> {
+    CURSOR_WAKE.get_or_init(|| Mutex::new(None))
+}
+
+fn notify_cursor_wake() {
+    if let Some(sender) = cursor_wake_channel()
+        .lock()
+        .ok()
+        .and_then(|slot| slot.as_ref().cloned())
+    {
+        let _ = sender.send(());
+    }
+}
+
 /// Start following the cursor for the edge windows that reported regions.
 /// Nothing runs while none has, so an idle desktop has no cursor loop at all.
 fn start_cursor_watcher(app: &AppHandle) {
     #[cfg(windows)]
     {
+        let (sender, receiver) = mpsc::channel();
+        match cursor_wake_channel().lock() {
+            Ok(mut slot) => *slot = Some(sender),
+            Err(_) => {
+                POLLING.store(false, Ordering::Release);
+                crate::plugin_host::log_window(
+                    app,
+                    "edge window cursor watcher wake channel unavailable",
+                );
+                return;
+            }
+        }
         let watcher_app = app.clone();
         let spawned = thread::Builder::new()
             .name("edge-window-cursor".into())
-            .spawn(move || watch_cursor(watcher_app));
+            .spawn(move || watch_cursor(watcher_app, receiver));
         if spawned.is_err() {
+            if let Ok(mut slot) = cursor_wake_channel().lock() {
+                *slot = None;
+            }
             POLLING.store(false, Ordering::Release);
             crate::plugin_host::log_window(app, "edge window cursor watcher failed to start");
         }
@@ -613,6 +667,11 @@ fn follow_cursor(app: &AppHandle) -> Option<Duration> {
         // Still holding the registry lock: a window that reports regions after
         // this point sees the loop as stopped and starts a new one.
         let Some(interval) = cursor_poll_interval(windows.values()) else {
+            // Clear the wake sender under the same lock that stopped the loop,
+            // so a new loop started right after cannot lose its sender.
+            if let Ok(mut slot) = cursor_wake_channel().lock() {
+                *slot = None;
+            }
             POLLING.store(false, Ordering::Release);
             return None;
         };
@@ -668,17 +727,32 @@ fn follow_cursor(app: &AppHandle) -> Option<Duration> {
     Some(next_poll)
 }
 
-/// Runs while at least one edge window has reported regions.
-#[cfg(windows)]
-fn watch_cursor(app: AppHandle) {
-    let mut interval = CURSOR_POLL;
+/// Wait for the next cursor pass, waking early when a window's state changes,
+/// then follow the cursor and wait for the interval that pass decided on.
+/// Returns `None` once no window needs watching. Kept independent of the app
+/// handle so tests can drive the loop directly.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn run_cursor_watcher(
+    receiver: &mpsc::Receiver<()>,
+    mut interval: Duration,
+    mut follow: impl FnMut() -> Option<Duration>,
+) {
     loop {
-        thread::sleep(interval);
-        match follow_cursor(&app) {
+        match receiver.recv_timeout(interval) {
+            Ok(()) | Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return,
+        }
+        match follow() {
             Some(next) => interval = next,
             None => return,
         }
     }
+}
+
+/// Runs while at least one edge window has reported regions.
+#[cfg(windows)]
+fn watch_cursor(app: AppHandle, receiver: mpsc::Receiver<()>) {
+    run_cursor_watcher(&receiver, CURSOR_POLL, || follow_cursor(&app));
 }
 
 /// Make one decided change happen on the exact window the cursor loop looked
@@ -768,6 +842,7 @@ fn window_frame(hwnd: isize) -> Option<edge_regions::WindowFrame> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     fn area(x: i32, y: i32, width: u32, height: u32) -> PhysicalBounds {
         PhysicalBounds {
@@ -944,7 +1019,7 @@ mod tests {
 
     #[test]
     fn cursor_poll_is_idle_while_only_hover_zones_guard_click_through_windows() {
-        // 藤蔓隐藏到顶边：只剩悬停热区，光标不在里面，且保持点击穿透。
+        // 贴边窗口隐藏到顶边：只剩悬停热区，光标不在里面，且保持点击穿透。
         let window = idle_hover_window();
         assert_eq!(poll_for(&window), Some(Duration::from_millis(120)));
 
@@ -1046,5 +1121,29 @@ mod tests {
         window.regions = Some(Regions::default());
         window.established = Established::default();
         assert_eq!(poll_for(&window), None);
+    }
+
+    #[test]
+    fn cursor_watcher_wakes_early_instead_of_waiting_out_its_interval() {
+        let (sender, receiver) = mpsc::channel();
+        let (called_tx, called_rx) = mpsc::channel();
+        let handle = thread::spawn(move || {
+            run_cursor_watcher(&receiver, Duration::from_secs(1), || {
+                let _ = called_tx.send(Instant::now());
+                None
+            });
+        });
+        thread::sleep(Duration::from_millis(20));
+        let sent = Instant::now();
+        sender.send(()).unwrap();
+        let called_at = called_rx
+            .recv_timeout(Duration::from_millis(300))
+            .expect("state changes must wake the cursor loop before its wait elapses");
+        assert!(
+            called_at.duration_since(sent) < Duration::from_millis(200),
+            "wake-up took {:?}",
+            called_at.duration_since(sent)
+        );
+        handle.join().unwrap();
     }
 }

@@ -147,10 +147,27 @@ fn same_program(left: &Path, right: &Path) -> bool {
     }
 }
 
-/// Resolve the configured interpreter into a real file. A bare `python.exe`
-/// is looked up in PATH because only then can its sibling `pythonw.exe` be
-/// inspected; app-execution alias directories and empty stubs are skipped so
-/// they cannot shadow a real installation.
+/// On Windows a path without an extension is resolved with `.exe` appended.
+/// Return that form when it differs, so an extensionless `PYTHON=python` or
+/// `C:\Python311\python` finds the real `python.exe` and its sibling.
+fn with_windows_exe_suffix(path: &Path) -> Option<PathBuf> {
+    #[cfg(windows)]
+    {
+        if path.extension().is_none() {
+            let mut candidate = path.as_os_str().to_os_string();
+            candidate.push(".exe");
+            return Some(PathBuf::from(candidate));
+        }
+    }
+    let _ = path;
+    None
+}
+
+/// Resolve the configured interpreter into a real file. A bare `python` or
+/// `python.exe` is looked up in PATH (with `.exe` appended on Windows when
+/// needed) because only then can its sibling `pythonw.exe` be inspected;
+/// app-execution alias directories and empty stubs are skipped so they cannot
+/// shadow a real installation.
 fn resolve_interpreter(raw: &str, path_env: Option<&OsStr>) -> PathBuf {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty() {
@@ -159,9 +176,18 @@ fn resolve_interpreter(raw: &str, path_env: Option<&OsStr>) -> PathBuf {
     let configured = Path::new(trimmed);
     let has_separator = trimmed.contains('\\') || trimmed.contains('/');
     if configured.is_absolute() || has_separator {
+        if is_real_executable(configured) {
+            return configured.to_path_buf();
+        }
+        if let Some(with_exe) = with_windows_exe_suffix(configured) {
+            if is_real_executable(&with_exe) {
+                return with_exe;
+            }
+        }
         return configured.to_path_buf();
     }
     if let Some(path_env) = path_env {
+        let windows_name = with_windows_exe_suffix(Path::new(trimmed));
         for dir in std::env::split_paths(path_env) {
             if dir.as_os_str().is_empty() || is_app_alias_dir(&dir) {
                 continue;
@@ -169,6 +195,12 @@ fn resolve_interpreter(raw: &str, path_env: Option<&OsStr>) -> PathBuf {
             let candidate = dir.join(trimmed);
             if is_real_executable(&candidate) {
                 return candidate;
+            }
+            if let Some(name) = &windows_name {
+                let candidate = dir.join(name);
+                if is_real_executable(&candidate) {
+                    return candidate;
+                }
             }
         }
     }
@@ -183,31 +215,103 @@ fn configured_python() -> PathBuf {
     resolve_interpreter(&raw, std::env::var_os("PATH").as_deref())
 }
 
-/// The only substitution we make is the canonical `python.exe` ->
-/// `pythonw.exe` sibling. Explicit `pythonw.exe`, versioned names such as
-/// `python3.exe`, and custom interpreters keep exactly what the user chose.
-fn python_candidates(interpreter: &Path) -> Vec<LaunchCandidate> {
-    let mut candidates = Vec::new();
-    let canonical_console = interpreter
+fn is_canonical_console_python(interpreter: &Path) -> bool {
+    interpreter
         .file_name()
         .and_then(|name| name.to_str())
-        .is_some_and(|name| name.eq_ignore_ascii_case("python.exe"));
-    if canonical_console {
-        if let Some(parent) = interpreter
+        .is_some_and(|name| {
+            name.eq_ignore_ascii_case("python.exe")
+                || (cfg!(windows) && name.eq_ignore_ascii_case("python"))
+        })
+}
+
+/// Pick the ordered launch candidates for a Python interpreter plus an
+/// optional human-readable reason when the windowless sibling was skipped.
+/// Only `python.exe` (or an extensionless `python` on Windows) is replaced
+/// with its same-directory `pythonw.exe`; explicit `pythonw.exe`, versioned
+/// names such as `python3.exe`, and custom interpreters keep exactly what the
+/// user chose.
+fn python_candidate_plan(interpreter: &Path) -> (Vec<LaunchCandidate>, Option<String>) {
+    let mut candidates = Vec::new();
+    let mut skipped_windowless = None;
+    if is_canonical_console_python(interpreter) {
+        match interpreter
             .parent()
             .filter(|parent| !parent.as_os_str().is_empty())
         {
-            let windowless = parent.join("pythonw.exe");
-            if !same_program(&windowless, interpreter) && is_real_executable(&windowless) {
-                candidates.push(LaunchCandidate {
-                    program: windowless,
-                });
+            Some(parent) => {
+                let windowless = parent.join("pythonw.exe");
+                if !same_program(&windowless, interpreter) {
+                    if is_real_executable(&windowless) {
+                        candidates.push(LaunchCandidate {
+                            program: windowless,
+                        });
+                    } else {
+                        skipped_windowless = Some(match fs::metadata(&windowless) {
+                            Ok(meta) if meta.is_file() && meta.len() == 0 => format!(
+                                "{} next to {} is a zero-byte stub; using {}",
+                                windowless.display(),
+                                interpreter.display(),
+                                interpreter.display()
+                            ),
+                            Ok(meta) if !meta.is_file() => format!(
+                                "{} next to {} is not a file; using {}",
+                                windowless.display(),
+                                interpreter.display(),
+                                interpreter.display()
+                            ),
+                            Ok(_) => format!(
+                                "{} next to {} is not executable; using {}",
+                                windowless.display(),
+                                interpreter.display(),
+                                interpreter.display()
+                            ),
+                            Err(error) if error.kind() == std::io::ErrorKind::NotFound => format!(
+                                "{} missing next to {}; using {}",
+                                windowless.display(),
+                                interpreter.display(),
+                                interpreter.display()
+                            ),
+                            Err(error) => format!(
+                                "{} next to {} is unusable ({error}); using {}",
+                                windowless.display(),
+                                interpreter.display(),
+                                interpreter.display()
+                            ),
+                        });
+                    }
+                }
+            }
+            None => {
+                skipped_windowless = Some(format!(
+                    "pythonw.exe sibling unavailable for {}; using {}",
+                    interpreter.display(),
+                    interpreter.display()
+                ));
             }
         }
     }
     candidates.push(LaunchCandidate {
         program: interpreter.to_path_buf(),
     });
+    (candidates, skipped_windowless)
+}
+
+fn python_candidates(interpreter: &Path) -> Vec<LaunchCandidate> {
+    python_candidate_plan(interpreter).0
+}
+
+/// Build the Python candidate list and record why `pythonw.exe` was skipped
+/// when the console interpreter is used directly. The log carries only the
+/// program name/path and the reason, never the sidecar token.
+fn python_candidates_logged(interpreter: &Path, host_log: &Path) -> Vec<LaunchCandidate> {
+    let (candidates, skipped_windowless) = python_candidate_plan(interpreter);
+    if let Some(reason) = skipped_windowless {
+        append_host_log(
+            host_log,
+            &format!("sidecar windowless runtime skipped: {reason}"),
+        );
+    }
     candidates
 }
 
@@ -427,6 +531,10 @@ fn spawn_sidecar(spec: &SidecarSpec, candidate: &LaunchCandidate) -> Result<Side
 
     let mut last = String::new();
     for _ in 0..50 {
+        if let Ok(Some(status)) = child.try_wait() {
+            last = format!("sidecar process exited early: {status}");
+            break;
+        }
         match health_once(port, &token, &spec.health_path) {
             Ok(_) => {
                 return Ok(Sidecar {
@@ -441,6 +549,10 @@ fn spawn_sidecar(spec: &SidecarSpec, candidate: &LaunchCandidate) -> Result<Side
             }
             Err(error) => {
                 last = error;
+                if let Ok(Some(status)) = child.try_wait() {
+                    last = format!("sidecar process exited early: {status}: {last}");
+                    break;
+                }
                 thread::sleep(Duration::from_millis(100));
             }
         }
@@ -470,7 +582,7 @@ fn start(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
     let host_log = spec.log_file.with_file_name("host-stdio.log");
     rotate_host_log(&host_log);
     let candidates = if is_python_script(&spec.command) {
-        python_candidates(&configured_python())
+        python_candidates_logged(&configured_python(), &host_log)
     } else {
         vec![LaunchCandidate {
             program: spec.command.clone(),
@@ -854,6 +966,7 @@ mod tests {
     use super::*;
     use std::io::Read;
     use std::net::TcpListener;
+    use std::time::Instant;
 
     fn endpoint(path: &str) -> SidecarEndpoint {
         SidecarEndpoint {
@@ -1297,5 +1410,269 @@ mod tests {
         assert!(logged.contains("windowless spawn failed"), "log: {logged}");
         assert!(logged.contains("console health failed"), "log: {logged}");
         assert!(logged.contains("no fallback left"), "log: {logged}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn bare_python_without_exe_resolves_path_console_and_windowless() {
+        let dir = tempfile::tempdir().unwrap();
+        let console = dir.path().join("python.exe");
+        let windowless = dir.path().join("pythonw.exe");
+        write_fake_interpreter(&console);
+        write_fake_interpreter(&windowless);
+
+        let resolved = resolve_interpreter("python", Some(dir.path().as_os_str()));
+        assert_eq!(resolved, console);
+        assert_eq!(
+            candidate_programs(python_candidates(&resolved)),
+            vec![windowless, console]
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn extensionless_python_path_uses_same_directory_windowless() {
+        let dir = tempfile::tempdir().unwrap();
+        let console = dir.path().join("python.exe");
+        let windowless = dir.path().join("pythonw.exe");
+        write_fake_interpreter(&console);
+        write_fake_interpreter(&windowless);
+        let extensionless = dir.path().join("python");
+
+        let resolved = resolve_interpreter(extensionless.to_str().unwrap(), None);
+        assert_eq!(resolved, console);
+        assert_eq!(
+            candidate_programs(python_candidates(&resolved)),
+            vec![windowless.clone(), console]
+        );
+        assert_eq!(
+            candidate_programs(python_candidates(&extensionless)),
+            vec![windowless, extensionless],
+            "an extensionless python path still finds its pythonw.exe sibling"
+        );
+    }
+
+    #[test]
+    fn missing_windowless_logs_skip_reason_and_uses_console() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_log = dir.path().join("host-stdio.log");
+        let console = dir.path().join("python.exe");
+        write_fake_interpreter(&console);
+
+        let candidates = python_candidates_logged(&console, &host_log);
+
+        assert_eq!(candidate_programs(candidates), vec![console]);
+        let logged = fs::read_to_string(&host_log).unwrap();
+        assert!(
+            logged.contains("windowless runtime skipped"),
+            "log: {logged}"
+        );
+        assert!(logged.contains("pythonw.exe"), "log: {logged}");
+        assert!(logged.contains("missing"), "log: {logged}");
+        assert!(logged.contains("python.exe"), "log: {logged}");
+    }
+
+    #[test]
+    fn empty_windowless_stub_logs_skip_reason_and_uses_console() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_log = dir.path().join("host-stdio.log");
+        let console = dir.path().join("python.exe");
+        let windowless = dir.path().join("pythonw.exe");
+        write_fake_interpreter(&console);
+        fs::write(&windowless, b"").unwrap();
+
+        let candidates = python_candidates_logged(&console, &host_log);
+
+        assert_eq!(candidate_programs(candidates), vec![console]);
+        let logged = fs::read_to_string(&host_log).unwrap();
+        assert!(
+            logged.contains("windowless runtime skipped"),
+            "log: {logged}"
+        );
+        assert!(logged.contains("pythonw.exe"), "log: {logged}");
+        assert!(logged.contains("zero-byte stub"), "log: {logged}");
+        assert!(logged.contains("python.exe"), "log: {logged}");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn spawn_sidecar_stops_health_loop_when_child_exits_early() {
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("exit.cmd");
+        fs::write(&script, "@set /p line=\r\n@exit /b 3\r\n").unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let comspec = std::env::var_os("ComSpec")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from(r"C:\Windows\System32\cmd.exe"));
+        let spec = SidecarSpec {
+            plugin_id: "early-exit".into(),
+            command: comspec,
+            args: vec![
+                "/d".into(),
+                "/c".into(),
+                script.to_string_lossy().to_string(),
+            ],
+            health_path: "/health".into(),
+            data_dir: dir.path().join("data"),
+            log_file: logs.join("sidecar.log"),
+            endpoints: Vec::new(),
+            max_in_flight: 1,
+        };
+        let candidate = LaunchCandidate {
+            program: spec.command.clone(),
+        };
+        let started = Instant::now();
+        let error = match spawn_sidecar(&spec, &candidate) {
+            Ok(mut sidecar) => {
+                stop_sidecar(&mut sidecar);
+                panic!("early-exiting child must fail health");
+            }
+            Err(error) => error,
+        };
+        let elapsed = started.elapsed();
+        assert!(error.contains("exited early"), "error: {error}");
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "early exit must not wait out the full 5s health window: {elapsed:?}"
+        );
+    }
+
+    #[cfg(windows)]
+    fn real_pythonw_for_smoke() -> Option<PathBuf> {
+        let preferred = PathBuf::from(
+            r"C:\Users\34292\AppData\Local\Programs\Python\Python311\pythonw.exe",
+        );
+        if is_real_executable(&preferred) {
+            return Some(preferred);
+        }
+        let resolved = resolve_interpreter(
+            "python.exe",
+            std::env::var_os("PATH").as_deref(),
+        );
+        python_candidates(&resolved)
+            .into_iter()
+            .map(|candidate| candidate.program)
+            .find(|program| {
+                program
+                    .file_name()
+                    .and_then(|name| name.to_str())
+                    .is_some_and(|name| name.eq_ignore_ascii_case("pythonw.exe"))
+                    && is_real_executable(program)
+            })
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn real_pythonw_sidecar_smoke() {
+        let Some(pythonw) = real_pythonw_for_smoke() else {
+            eprintln!("skipping real pythonw smoke: pythonw.exe not available on this machine");
+            return;
+        };
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("smoke_sidecar.py");
+        let source = r##"
+import sys
+from http.server import BaseHTTPRequestHandler, HTTPServer
+from threading import Thread
+
+token = sys.stdin.readline().strip()
+if not token:
+    sys.exit(2)
+port = int(sys.argv[1])
+
+class Handler(BaseHTTPRequestHandler):
+    def log_message(self, format, *args):
+        pass
+
+    def _send(self, code, body):
+        data = body.encode("utf-8")
+        self.send_response(code)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _authorized(self):
+        return self.headers.get("X-Token") == token
+
+    def do_GET(self):
+        if self.path != "/health":
+            self._send(404, '{"ok":false}')
+            return
+        if not self._authorized():
+            self._send(401, '{"ok":false}')
+            return
+        self._send(200, '{"ok":true}')
+
+    def do_POST(self):
+        if self.path != "/shutdown":
+            self._send(404, '{"ok":false}')
+            return
+        if not self._authorized():
+            self._send(401, '{"ok":false}')
+            return
+        self._send(200, '{"ok":true}')
+        Thread(target=server.shutdown, daemon=True).start()
+
+server = HTTPServer(("127.0.0.1", port), Handler)
+
+def watch_stdin():
+    for line in sys.stdin:
+        if line.strip() == "shutdown":
+            server.shutdown()
+            return
+
+Thread(target=watch_stdin, daemon=True).start()
+server.serve_forever()
+server.server_close()
+"##;
+        fs::write(&script, source).unwrap();
+        let logs = dir.path().join("logs");
+        fs::create_dir_all(&logs).unwrap();
+        let spec = SidecarSpec {
+            plugin_id: "pythonw-smoke".into(),
+            command: script,
+            args: vec!["${port}".into()],
+            health_path: "/health".into(),
+            data_dir: dir.path().join("data"),
+            log_file: logs.join("sidecar.log"),
+            endpoints: vec![SidecarEndpoint {
+                id: "shutdown".into(),
+                method: "POST".into(),
+                path: "/shutdown".into(),
+                timeout_ms: 5_000,
+                max_bytes: 1 << 20,
+            }],
+            max_in_flight: 1,
+        };
+        let candidate = LaunchCandidate {
+            program: pythonw.clone(),
+        };
+        let mut sidecar = spawn_sidecar(&spec, &candidate).unwrap_or_else(|error| {
+            let log = fs::read_to_string(logs.join("host-stdio.log")).unwrap_or_default();
+            panic!(
+                "pythonw sidecar failed via {}: {error}; host log: {log}",
+                pythonw.display()
+            )
+        });
+        let health = health_once(sidecar.port, &sidecar.token, "/health")
+            .expect("health with the stdin token must succeed under pythonw.exe");
+        assert_eq!(health["ok"], true);
+        assert!(
+            health_once(sidecar.port, "wrong-token", "/health").is_err(),
+            "health must reject the wrong X-Token"
+        );
+        let started = Instant::now();
+        stop_sidecar(&mut sidecar);
+        let elapsed = started.elapsed();
+        assert!(
+            elapsed < Duration::from_secs(5),
+            "stop_sidecar should ask pythonw.exe to exit gracefully: {elapsed:?}"
+        );
+        assert!(
+            matches!(sidecar.child.try_wait(), Ok(Some(_))),
+            "pythonw.exe sidecar should have exited after stdin shutdown"
+        );
     }
 }

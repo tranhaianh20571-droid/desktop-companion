@@ -724,9 +724,10 @@ fn cleanup_leftovers(plugin_dir: &Path) {
 /// from caller state, and a missing `current.json` leaves the directory alone.
 ///
 /// Cleanup is confined to `versions/`: `data/`, `logs/` and the pointer files
-/// live outside it. Individual removal failures are skipped.
-pub fn prune_versions_at(plugin_dir: &Path) {
-    let _ = prune_versions_in(plugin_dir);
+/// live outside it. Returns the directories that could not be removed; callers
+/// choose how to record them without interrupting the operation.
+pub fn prune_versions_at(plugin_dir: &Path) -> Vec<String> {
+    prune_versions_in(plugin_dir)
 }
 
 fn prune_versions_in(plugin_dir: &Path) -> Vec<String> {
@@ -798,8 +799,16 @@ pub fn prune_all_versions(app: &AppHandle) {
     let Ok(root) = app.path().app_data_dir() else {
         return;
     };
-    for failure in prune_all_versions_at(&root) {
-        crate::plugin_host::log_window(app, &format!("plugin version prune skipped: {failure}"));
+    log_prune_failures(app, &prune_all_versions_at(&root));
+}
+
+fn log_prune_failure(app: &AppHandle, failure: &str) {
+    crate::plugin_host::log_window(app, &format!("plugin version prune skipped: {failure}"));
+}
+
+fn log_prune_failures(app: &AppHandle, failures: &[String]) {
+    for failure in failures {
+        log_prune_failure(app, failure);
     }
 }
 
@@ -930,6 +939,16 @@ pub fn stage_bytes(root: &Path, bytes: &[u8]) -> Result<StagedInstall, String> {
 /// active version is moved aside first, so a failed rename never deletes the
 /// only copy of the installed plugin.
 pub fn commit_staged(staged: StagedInstall, source: &str) -> Result<InstalledPlugin, String> {
+    commit_staged_with_log(staged, source, |_| {})
+}
+
+/// Same as `commit_staged`, but records each version-prune failure through
+/// `on_prune_failure`. Pruning failures never interrupt the install.
+pub fn commit_staged_with_log(
+    staged: StagedInstall,
+    source: &str,
+    mut on_prune_failure: impl FnMut(&str),
+) -> Result<InstalledPlugin, String> {
     let StagedInstall {
         manifest,
         plugin_dir,
@@ -982,12 +1001,26 @@ pub fn commit_staged(staged: StagedInstall, source: &str) -> Result<InstalledPlu
     }
     .filter(|old| versions.join(&old.version).is_dir());
     write_previous(&plugin_dir, previous.as_ref())?;
-    prune_versions_at(&plugin_dir);
+    for failure in prune_versions_at(&plugin_dir) {
+        on_prune_failure(&failure);
+    }
 
     Ok(InstalledPlugin {
         manifest,
         current,
         root: version_dir,
+    })
+}
+
+/// Commit a staged install and log any version-prune failure the same way
+/// startup cleanup does.
+pub fn commit_staged_for_app(
+    staged: StagedInstall,
+    source: &str,
+    app: &AppHandle,
+) -> Result<InstalledPlugin, String> {
+    commit_staged_with_log(staged, source, |failure| {
+        log_prune_failure(app, failure);
     })
 }
 
@@ -1014,7 +1047,9 @@ pub fn install_local(
     source: &str,
 ) -> Result<InstalledPlugin, String> {
     let root = app.path().app_data_dir().map_err(|error| error.to_string())?;
-    install_local_at(&root, zip_path, source)
+    let bytes = fs::read(zip_path).map_err(|error| error.to_string())?;
+    let staged = stage_bytes(&root, &bytes)?;
+    commit_staged_for_app(staged, source, app)
 }
 
 pub fn list_at(root: &Path) -> Result<Vec<InstalledPlugin>, String> {
@@ -2257,13 +2292,51 @@ mod tests {
             .open(locked.join("stale.txt"))
             .unwrap();
 
-        prune_versions_at(&plugin_dir);
-
+        let failures = prune_versions_at(&plugin_dir);
+        assert_eq!(failures.len(), 1, "{failures:?}");
+        assert!(failures[0].contains("0.1.0"), "{failures:?}");
         assert!(locked.is_dir());
         assert_eq!(version_dir_names(&plugin_dir), ["0.1.0", "0.2.0", "0.3.0"]);
         drop(lock);
 
-        prune_versions_at(&plugin_dir);
+        let failures = prune_versions_at(&plugin_dir);
+        assert!(failures.is_empty(), "{failures:?}");
         assert_eq!(version_dir_names(&plugin_dir), ["0.2.0", "0.3.0"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn commit_logs_prune_failure_and_still_installs() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        install_version(root.path(), "0.1.0");
+        install_version(root.path(), "0.2.0");
+        let plugin_dir = root.path().join("plugins/com.example.hello");
+        let locked = plugin_dir.join("versions/0.1.0");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("stale.txt"), b"stale").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(locked.join("stale.txt"))
+            .unwrap();
+
+        let zip_path = root.path().join("hello-0.3.0.zip");
+        make_zip_version(&zip_path, "0.3.0");
+        let bytes = fs::read(&zip_path).unwrap();
+        let staged = stage_bytes(root.path(), &bytes).unwrap();
+        let mut logged = Vec::new();
+        let installed = commit_staged_with_log(staged, "local", |failure| {
+            logged.push(failure.to_string());
+        })
+        .unwrap();
+
+        assert_eq!(installed.manifest.version, "0.3.0");
+        assert_eq!(logged.len(), 1, "logged: {logged:?}");
+        assert!(logged[0].contains("0.1.0"), "logged: {logged:?}");
+        assert!(logged[0].contains(": "), "logged: {logged:?}");
+        assert!(locked.is_dir());
+        drop(lock);
     }
 }
