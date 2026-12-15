@@ -2,6 +2,7 @@ use crate::plugin_registry::SidecarEndpoint;
 use reqwest::header::CONTENT_TYPE;
 use serde_json::{json, Value};
 use std::collections::{HashMap, HashSet};
+use std::ffi::OsStr;
 use std::fs;
 use std::io::Write;
 use std::net::TcpListener;
@@ -102,6 +103,174 @@ fn close_job(job: usize) {
     }
 }
 
+/// One interpreter to try for a Python script sidecar. The list is ordered:
+/// the windowless runtime comes first when it is a real file next to the
+/// configured `python.exe`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct LaunchCandidate {
+    program: PathBuf,
+}
+
+fn is_python_script(command: &Path) -> bool {
+    command
+        .extension()
+        .and_then(|extension| extension.to_str())
+        .is_some_and(|extension| extension.eq_ignore_ascii_case("py"))
+}
+
+/// Zero-byte files are Microsoft Store / app-execution alias stubs, not real
+/// interpreters, so they never qualify as an executable candidate.
+fn is_real_executable(path: &Path) -> bool {
+    fs::metadata(path)
+        .map(|meta| meta.is_file() && meta.len() > 0)
+        .unwrap_or(false)
+}
+
+fn is_app_alias_dir(dir: &Path) -> bool {
+    dir.components().any(|component| {
+        component
+            .as_os_str()
+            .to_string_lossy()
+            .eq_ignore_ascii_case("WindowsApps")
+    })
+}
+
+fn same_program(left: &Path, right: &Path) -> bool {
+    if let (Ok(left), Ok(right)) = (fs::canonicalize(left), fs::canonicalize(right)) {
+        return left == right;
+    }
+    if cfg!(windows) {
+        left.to_string_lossy()
+            .eq_ignore_ascii_case(&right.to_string_lossy())
+    } else {
+        left == right
+    }
+}
+
+/// Resolve the configured interpreter into a real file. A bare `python.exe`
+/// is looked up in PATH because only then can its sibling `pythonw.exe` be
+/// inspected; app-execution alias directories and empty stubs are skipped so
+/// they cannot shadow a real installation.
+fn resolve_interpreter(raw: &str, path_env: Option<&OsStr>) -> PathBuf {
+    let trimmed = raw.trim().trim_matches('"');
+    if trimmed.is_empty() {
+        return PathBuf::from("python.exe");
+    }
+    let configured = Path::new(trimmed);
+    let has_separator = trimmed.contains('\\') || trimmed.contains('/');
+    if configured.is_absolute() || has_separator {
+        return configured.to_path_buf();
+    }
+    if let Some(path_env) = path_env {
+        for dir in std::env::split_paths(path_env) {
+            if dir.as_os_str().is_empty() || is_app_alias_dir(&dir) {
+                continue;
+            }
+            let candidate = dir.join(trimmed);
+            if is_real_executable(&candidate) {
+                return candidate;
+            }
+        }
+    }
+    configured.to_path_buf()
+}
+
+fn configured_python() -> PathBuf {
+    let raw = std::env::var("PYTHON")
+        .ok()
+        .filter(|value| !value.trim().is_empty())
+        .unwrap_or_else(|| "python.exe".to_string());
+    resolve_interpreter(&raw, std::env::var_os("PATH").as_deref())
+}
+
+/// The only substitution we make is the canonical `python.exe` ->
+/// `pythonw.exe` sibling. Explicit `pythonw.exe`, versioned names such as
+/// `python3.exe`, and custom interpreters keep exactly what the user chose.
+fn python_candidates(interpreter: &Path) -> Vec<LaunchCandidate> {
+    let mut candidates = Vec::new();
+    let canonical_console = interpreter
+        .file_name()
+        .and_then(|name| name.to_str())
+        .is_some_and(|name| name.eq_ignore_ascii_case("python.exe"));
+    if canonical_console {
+        if let Some(parent) = interpreter
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        {
+            let windowless = parent.join("pythonw.exe");
+            if !same_program(&windowless, interpreter) && is_real_executable(&windowless) {
+                candidates.push(LaunchCandidate {
+                    program: windowless,
+                });
+            }
+        }
+    }
+    candidates.push(LaunchCandidate {
+        program: interpreter.to_path_buf(),
+    });
+    candidates
+}
+
+/// Append a host-side line to the sidecar stdio log. Only startup decisions
+/// land here; child output keeps using the same file through inherited
+/// handles.
+fn append_host_log(path: &Path, message: &str) {
+    if let Ok(mut file) = fs::OpenOptions::new().create(true).append(true).open(path) {
+        let _ = writeln!(file, "[host] {message}");
+    }
+}
+
+/// Walk the ordered candidates until one completes spawn, job assignment,
+/// token hand-off and health checks. A failed attempt is expected to have
+/// cleaned up after itself; the next candidate is logged before it is tried.
+fn run_candidates<F>(
+    candidates: &[LaunchCandidate],
+    host_log: &Path,
+    mut attempt: F,
+) -> Result<usize, String>
+where
+    F: FnMut(&LaunchCandidate) -> Result<(), String>,
+{
+    if candidates.is_empty() {
+        return Err("no sidecar interpreter candidates".to_string());
+    }
+    let mut last_error = String::new();
+    for (index, candidate) in candidates.iter().enumerate() {
+        match attempt(candidate) {
+            Ok(()) => {
+                append_host_log(
+                    host_log,
+                    &format!("sidecar started via {}", candidate.program.display()),
+                );
+                return Ok(index);
+            }
+            Err(error) => {
+                last_error = error;
+                match candidates.get(index + 1) {
+                    Some(next) => append_host_log(
+                        host_log,
+                        &format!(
+                            "sidecar launch via {} failed: {}; falling back to {}",
+                            candidate.program.display(),
+                            last_error,
+                            next.program.display()
+                        ),
+                    ),
+                    None => append_host_log(
+                        host_log,
+                        &format!(
+                            "sidecar launch via {} failed: {}; no fallback left",
+                            candidate.program.display(),
+                            last_error
+                        ),
+                    ),
+                }
+            }
+        }
+    }
+    Err(last_error)
+}
+
 /// One process-wide blocking client so every sidecar call reuses the same
 /// loopback connection pool instead of spawning a fresh runtime per request.
 /// Built without system proxy detection: loopback traffic must never be sent
@@ -188,16 +357,8 @@ fn rotate_host_log(path: &Path) {
     }
 }
 
-fn start(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
-    if !spec.command.is_file() {
-        return Err(format!("sidecar command missing: {}", spec.command.display()));
-    }
-    fs::create_dir_all(&spec.data_dir).map_err(|error| error.to_string())?;
-    if let Some(parent) = spec.log_file.parent() {
-        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
-    }
+fn spawn_sidecar(spec: &SidecarSpec, candidate: &LaunchCandidate) -> Result<Sidecar, String> {
     let host_log = spec.log_file.with_file_name("host-stdio.log");
-    rotate_host_log(&host_log);
     let stdout = fs::OpenOptions::new()
         .create(true)
         .append(true)
@@ -207,21 +368,16 @@ fn start(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
         .try_clone()
         .map_err(|error| format!("host log clone failed: {error}"))?;
     let port = free_port()?;
-    let python = std::env::var("PYTHON").unwrap_or_else(|_| "python.exe".to_string());
-    let is_python = spec
-        .command
-        .extension()
-        .and_then(|extension| extension.to_str())
-        .is_some_and(|extension| extension.eq_ignore_ascii_case("py"));
-    let mut command = if is_python {
-        let mut command = Command::new(python);
+    let mut command = if is_python_script(&spec.command) {
+        let mut command = Command::new(&candidate.program);
         command.arg(&spec.command);
         command
     } else {
         Command::new(&spec.command)
     };
     // Python is a console program; without CREATE_NO_WINDOW a GUI host pops
-    // a terminal window every time the sidecar starts.
+    // a terminal window every time the sidecar starts. `pythonw.exe` has no
+    // console at all, and the flag is harmless for it.
     #[cfg(windows)]
     command.creation_flags(0x0800_0000);
 
@@ -231,50 +387,57 @@ fn start(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
         .stdout(Stdio::from(stdout))
         .stderr(Stdio::from(stderr));
 
-    let mut child = command
-        .spawn()
-        .map_err(|error| format!("sidecar spawn failed: {error}"))?;
-    let job = create_job()?;
+    let mut child = command.spawn().map_err(|error| {
+        format!(
+            "sidecar spawn failed via {}: {error}",
+            candidate.program.display()
+        )
+    })?;
+    let job = match create_job() {
+        Ok(job) => job,
+        Err(error) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            return Err(format!("sidecar job creation failed: {error}"));
+        }
+    };
     if let Err(error) = assign_job(job, child.id()) {
         let _ = child.kill();
+        let _ = child.wait();
         close_job(job);
         return Err(format!("sidecar job assignment failed: {error}"));
     }
 
     let token = format!("sidecar-{}-{}", std::process::id(), port);
-    if let Some(stdin) = child.stdin.as_mut() {
-        stdin
-            .write_all(format!("{token}\n").as_bytes())
-            .map_err(|error| error.to_string())?;
-        stdin.flush().map_err(|error| error.to_string())?;
-    } else {
+    let Some(stdin) = child.stdin.as_mut() else {
         let _ = child.kill();
+        let _ = child.wait();
         close_job(job);
         return Err("sidecar stdin unavailable".into());
+    };
+    if let Err(error) = stdin
+        .write_all(format!("{token}\n").as_bytes())
+        .and_then(|_| stdin.flush())
+    {
+        let _ = child.kill();
+        let _ = child.wait();
+        close_job(job);
+        return Err(format!("sidecar stdin unavailable: {error}"));
     }
 
     let mut last = String::new();
     for _ in 0..50 {
         match health_once(port, &token, &spec.health_path) {
             Ok(_) => {
-                let state = app.state::<SidecarState>();
-                state
-                    .0
-                    .lock()
-                    .map_err(|_| "sidecar state poisoned")?
-                    .insert(
-                        spec.plugin_id.clone(),
-                        Sidecar {
-                            child,
-                            job,
-                            token,
-                            port,
-                            health_path: spec.health_path.clone(),
-                            endpoints: spec.endpoints.clone(),
-                            max_in_flight: spec.max_in_flight,
-                        },
-                    );
-                return Ok(());
+                return Ok(Sidecar {
+                    child,
+                    job,
+                    token,
+                    port,
+                    health_path: spec.health_path.clone(),
+                    endpoints: spec.endpoints.clone(),
+                    max_in_flight: spec.max_in_flight,
+                });
             }
             Err(error) => {
                 last = error;
@@ -294,6 +457,40 @@ fn start(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
     };
     stop_sidecar(&mut failed);
     Err(format!("sidecar health failed: {last}"))
+}
+
+fn start(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
+    if !spec.command.is_file() {
+        return Err(format!("sidecar command missing: {}", spec.command.display()));
+    }
+    fs::create_dir_all(&spec.data_dir).map_err(|error| error.to_string())?;
+    if let Some(parent) = spec.log_file.parent() {
+        fs::create_dir_all(parent).map_err(|error| error.to_string())?;
+    }
+    let host_log = spec.log_file.with_file_name("host-stdio.log");
+    rotate_host_log(&host_log);
+    let candidates = if is_python_script(&spec.command) {
+        python_candidates(&configured_python())
+    } else {
+        vec![LaunchCandidate {
+            program: spec.command.clone(),
+        }]
+    };
+    let state = app.state::<SidecarState>();
+    run_candidates(&candidates, &host_log, |candidate| {
+        let sidecar = spawn_sidecar(spec, candidate)?;
+        let mut sidecars = match state.0.lock() {
+            Ok(sidecars) => sidecars,
+            Err(_) => {
+                let mut orphan = sidecar;
+                stop_sidecar(&mut orphan);
+                return Err("sidecar state poisoned".to_string());
+            }
+        };
+        sidecars.insert(spec.plugin_id.clone(), sidecar);
+        Ok(())
+    })
+    .map(|_| ())
 }
 
 pub fn ensure(app: &AppHandle, spec: &SidecarSpec) -> Result<(), String> {
@@ -886,5 +1083,219 @@ mod tests {
             request.to_ascii_lowercase().contains("x-token: tok"),
             "request: {request}"
         );
+    }
+
+    fn write_fake_interpreter(path: &Path) {
+        fs::write(path, b"fake interpreter").unwrap();
+    }
+
+    fn candidate_programs(candidates: Vec<LaunchCandidate>) -> Vec<PathBuf> {
+        candidates
+            .into_iter()
+            .map(|candidate| candidate.program)
+            .collect()
+    }
+
+    #[test]
+    fn python_sidecar_prefers_same_directory_windowless_runtime() {
+        let dir = tempfile::tempdir().unwrap();
+        let console = dir.path().join("python.exe");
+        let windowless = dir.path().join("pythonw.exe");
+        write_fake_interpreter(&console);
+        write_fake_interpreter(&windowless);
+
+        assert_eq!(
+            candidate_programs(python_candidates(&console)),
+            vec![windowless, console],
+            "the windowless runtime must be tried before the console interpreter"
+        );
+    }
+
+    #[test]
+    fn python_sidecar_without_windowless_runtime_uses_console_only() {
+        let dir = tempfile::tempdir().unwrap();
+        let console = dir.path().join("python.exe");
+        write_fake_interpreter(&console);
+
+        assert_eq!(candidate_programs(python_candidates(&console)), vec![console]);
+    }
+
+    #[test]
+    fn empty_windowless_stub_is_not_used() {
+        let dir = tempfile::tempdir().unwrap();
+        let console = dir.path().join("python.exe");
+        let windowless = dir.path().join("pythonw.exe");
+        write_fake_interpreter(&console);
+        // Microsoft Store / app-execution aliases are zero-byte stubs; they are
+        // not real interpreters and must not be preferred.
+        fs::write(&windowless, b"").unwrap();
+
+        assert_eq!(candidate_programs(python_candidates(&console)), vec![console]);
+    }
+
+    #[test]
+    fn explicit_windowless_interpreter_is_kept_as_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let console = dir.path().join("python.exe");
+        let windowless = dir.path().join("pythonw.exe");
+        write_fake_interpreter(&console);
+        write_fake_interpreter(&windowless);
+
+        assert_eq!(
+            candidate_programs(python_candidates(&windowless)),
+            vec![windowless],
+            "an explicitly configured pythonw.exe must not be rewritten"
+        );
+    }
+
+    #[test]
+    fn custom_interpreter_is_kept_as_is() {
+        let dir = tempfile::tempdir().unwrap();
+        let console = dir.path().join("python.exe");
+        let windowless = dir.path().join("pythonw.exe");
+        let custom = dir.path().join("portable-python-runtime.exe");
+        write_fake_interpreter(&console);
+        write_fake_interpreter(&windowless);
+        write_fake_interpreter(&custom);
+
+        assert_eq!(
+            candidate_programs(python_candidates(&custom)),
+            vec![custom],
+            "a user-supplied interpreter keeps its exact executable"
+        );
+    }
+
+    #[test]
+    fn versioned_python_interpreter_is_not_guessed() {
+        let dir = tempfile::tempdir().unwrap();
+        let versioned = dir.path().join("python3.exe");
+        let windowless = dir.path().join("pythonw.exe");
+        write_fake_interpreter(&versioned);
+        write_fake_interpreter(&windowless);
+
+        assert_eq!(
+            candidate_programs(python_candidates(&versioned)),
+            vec![versioned],
+            "only the canonical python.exe gets a pythonw.exe sibling substitution"
+        );
+    }
+
+    #[test]
+    fn bare_python_name_resolves_into_path_directory() {
+        let dir = tempfile::tempdir().unwrap();
+        let console = dir.path().join("python.exe");
+        let windowless = dir.path().join("pythonw.exe");
+        write_fake_interpreter(&console);
+        write_fake_interpreter(&windowless);
+
+        let resolved = resolve_interpreter("python.exe", Some(dir.path().as_os_str()));
+        assert_eq!(resolved, console);
+        assert_eq!(
+            candidate_programs(python_candidates(&resolved)),
+            vec![windowless, console]
+        );
+    }
+
+    #[test]
+    fn windows_apps_aliases_and_empty_stubs_are_skipped() {
+        let root = tempfile::tempdir().unwrap();
+        let alias = root.path().join("WindowsApps");
+        let real = root.path().join("Python312");
+        fs::create_dir_all(&alias).unwrap();
+        fs::create_dir_all(&real).unwrap();
+        fs::write(alias.join("python.exe"), b"").unwrap();
+        fs::write(alias.join("pythonw.exe"), b"").unwrap();
+        write_fake_interpreter(&real.join("python.exe"));
+        write_fake_interpreter(&real.join("pythonw.exe"));
+        let path_env =
+            std::env::join_paths([alias.as_os_str(), real.as_os_str()]).unwrap();
+
+        let resolved = resolve_interpreter("python.exe", Some(&path_env));
+        assert_eq!(
+            resolved,
+            real.join("python.exe"),
+            "zero-byte app aliases must not shadow a real interpreter"
+        );
+    }
+
+    #[test]
+    fn failed_windowless_launch_falls_back_to_console_and_logs_reason() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_log = dir.path().join("host-stdio.log");
+        let console = dir.path().join("python.exe");
+        let windowless = dir.path().join("pythonw.exe");
+        write_fake_interpreter(&console);
+        write_fake_interpreter(&windowless);
+        let candidates = python_candidates(&console);
+        let mut attempted: Vec<PathBuf> = Vec::new();
+
+        let selected = run_candidates(&candidates, &host_log, |candidate| {
+            attempted.push(candidate.program.clone());
+            if candidate.program == windowless {
+                Err("health status 503".to_string())
+            } else {
+                Ok(())
+            }
+        })
+        .unwrap();
+
+        assert_eq!(selected, 1, "the console interpreter is the accepted fallback");
+        assert_eq!(attempted, vec![windowless, console]);
+        let logged = fs::read_to_string(&host_log).unwrap();
+        assert!(logged.contains("pythonw.exe"), "log: {logged}");
+        assert!(logged.contains("health status 503"), "log: {logged}");
+        assert!(logged.contains("falling back"), "log: {logged}");
+    }
+
+    #[test]
+    fn healthy_windowless_launch_does_not_fall_back() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_log = dir.path().join("host-stdio.log");
+        let console = dir.path().join("python.exe");
+        let windowless = dir.path().join("pythonw.exe");
+        write_fake_interpreter(&console);
+        write_fake_interpreter(&windowless);
+        let candidates = python_candidates(&console);
+        let mut attempted: Vec<PathBuf> = Vec::new();
+
+        let selected = run_candidates(&candidates, &host_log, |candidate| {
+            attempted.push(candidate.program.clone());
+            Ok(())
+        })
+        .unwrap();
+
+        assert_eq!(selected, 0);
+        assert_eq!(attempted, vec![windowless]);
+        let logged = fs::read_to_string(&host_log).unwrap();
+        assert!(!logged.contains("falling back"), "log: {logged}");
+    }
+
+    #[test]
+    fn all_candidates_failing_reports_the_last_error() {
+        let dir = tempfile::tempdir().unwrap();
+        let host_log = dir.path().join("host-stdio.log");
+        let console = dir.path().join("python.exe");
+        let windowless = dir.path().join("pythonw.exe");
+        write_fake_interpreter(&console);
+        write_fake_interpreter(&windowless);
+        let candidates = python_candidates(&console);
+        let mut attempted: Vec<PathBuf> = Vec::new();
+
+        let error = run_candidates(&candidates, &host_log, |candidate| {
+            attempted.push(candidate.program.clone());
+            if candidate.program == windowless {
+                Err("windowless spawn failed".to_string())
+            } else {
+                Err("console health failed".to_string())
+            }
+        })
+        .unwrap_err();
+
+        assert_eq!(error, "console health failed");
+        assert_eq!(attempted, vec![windowless, console]);
+        let logged = fs::read_to_string(&host_log).unwrap();
+        assert!(logged.contains("windowless spawn failed"), "log: {logged}");
+        assert!(logged.contains("console health failed"), "log: {logged}");
+        assert!(logged.contains("no fallback left"), "log: {logged}");
     }
 }
