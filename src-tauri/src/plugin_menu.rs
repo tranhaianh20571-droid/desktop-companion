@@ -31,6 +31,25 @@ impl MenuVisibilityState {
         Ok(visible)
     }
 
+    /// Force a plugin's menu entry back to visible when it is currently
+    /// hidden, whether hidden by its manifest default or by `menu.setVisible`.
+    /// Returns true only when the stored state changed, so callers can skip
+    /// broadcasting an unchanged value.
+    pub fn restore_visible_if_hidden(&self, plugin_id: &str, manifest_hidden: bool) -> bool {
+        let Ok(mut visibility) = self.0.lock() else {
+            return false;
+        };
+        let currently_hidden = visibility
+            .get(plugin_id)
+            .copied()
+            .unwrap_or(manifest_hidden);
+        if !currently_hidden {
+            return false;
+        }
+        visibility.insert(plugin_id.to_string(), false);
+        true
+    }
+
     pub fn remove(&self, plugin_id: &str) {
         if let Ok(mut visibility) = self.0.lock() {
             visibility.remove(plugin_id);
@@ -98,5 +117,43 @@ mod tests {
             .unwrap();
         menus.remove("a");
         assert!(menus.hidden("a", true));
+    }
+
+    #[test]
+    fn restore_visible_if_hidden_reveals_manifest_default_hidden() {
+        let menus = MenuVisibilityState::default();
+        assert!(menus.restore_visible_if_hidden("a", true));
+        assert!(!menus.hidden("a", true));
+        // A second restore is a no-op; no duplicate menu-changed broadcast.
+        assert!(!menus.restore_visible_if_hidden("a", true));
+    }
+
+    #[test]
+    fn restore_visible_if_hidden_reveals_runtime_hidden() {
+        let menus = MenuVisibilityState::default();
+        menus
+            .set_visible("a", Some(&json!({ "visible": false })))
+            .unwrap();
+        assert!(menus.hidden("a", false));
+        assert!(menus.restore_visible_if_hidden("a", false));
+        assert!(!menus.hidden("a", false));
+        assert!(!menus.restore_visible_if_hidden("a", false));
+    }
+
+    #[test]
+    fn restore_visible_if_hidden_leaves_visible_plugins_untouched() {
+        let menus = MenuVisibilityState::default();
+        // Manifest-visible plugin without any runtime override.
+        assert!(!menus.restore_visible_if_hidden("a", false));
+        assert!(!menus.hidden("a", false));
+        // No runtime entry was written, so the manifest default still applies.
+        assert!(menus.hidden("a", true));
+
+        // Runtime-visible plugin whose manifest default is hidden.
+        menus
+            .set_visible("b", Some(&json!({ "visible": true })))
+            .unwrap();
+        assert!(!menus.restore_visible_if_hidden("b", true));
+        assert!(!menus.hidden("b", true));
     }
 }

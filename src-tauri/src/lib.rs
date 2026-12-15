@@ -112,10 +112,14 @@ pub fn run() {
                     if let Some(plugin_id) =
                         plugin_host::forget(window.app_handle(), window.label())
                     {
-                        if !plugin_host::has_windows_for_plugin(window.app_handle(), &plugin_id)
-                            && !plugin_host::sidecar_persistent(window.app_handle(), &plugin_id)
-                        {
-                            plugin_sidecar::stop(window.app_handle(), &plugin_id);
+                        if !plugin_host::has_windows_for_plugin(window.app_handle(), &plugin_id) {
+                            plugin_host::restore_menu_visibility_if_hidden(
+                                window.app_handle(),
+                                &plugin_id,
+                            );
+                            if !plugin_host::sidecar_persistent(window.app_handle(), &plugin_id) {
+                                plugin_sidecar::stop(window.app_handle(), &plugin_id);
+                            }
                         }
                     }
                 }

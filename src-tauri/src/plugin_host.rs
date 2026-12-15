@@ -927,6 +927,29 @@ fn current_menu_hidden(app: &AppHandle, plugin: &plugin_registry::InstalledPlugi
         .hidden(&plugin.manifest.id, plugin.manifest.menu_hidden())
 }
 
+/// Safety net for when a plugin loses its last window (closed by the user,
+/// Alt+F4, crash or watchdog cleanup): if the plugin's menu entry is hidden,
+/// reveal it again so the user always has a way back into the plugin. The
+/// manifest default is consulted when the plugin is still installed; a
+/// runtime override (even for an unresolvable plugin) is still restored
+/// because the stored visibility maps directly to hidden `true`. Returns
+/// true when the state changed and an event was emitted.
+pub fn restore_menu_visibility_if_hidden(app: &AppHandle, plugin_id: &str) -> bool {
+    let manifest_hidden = plugin_registry::resolve(app, plugin_id)
+        .map(|plugin| plugin.manifest.menu_hidden())
+        .unwrap_or(false);
+    let changed = app
+        .state::<MenuVisibilityState>()
+        .restore_visible_if_hidden(plugin_id, manifest_hidden);
+    if changed {
+        let _ = app.emit(
+            MENU_CHANGED_EVENT,
+            json!({ "pluginId": plugin_id, "visible": true }),
+        );
+    }
+    changed
+}
+
 #[tauri::command]
 pub fn plugin_list(app: AppHandle) -> Result<Vec<PluginView>, String> {
     plugin_registry::list(&app).map(|plugins| {
