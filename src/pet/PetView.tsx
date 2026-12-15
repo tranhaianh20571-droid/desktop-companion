@@ -77,11 +77,11 @@ export function PetView({ config, onConfigChange }: Props) {
   useEffect(() => () => {
     for (const timer of [hideTimer, moodTimer, sleepTimer]) if (timer.current) clearTimeout(timer.current)
   }, [])
-  // 换表情：除待机外都只保持一会儿，和气泡一起回到待机。
+  // 换表情：犯困要一直保持到用户交互叫醒；其它非待机表情只保持一会儿，和气泡一起回到待机。
   const showMood = useCallback((next: Mood) => {
     setMood(next)
     if (moodTimer.current) clearTimeout(moodTimer.current)
-    moodTimer.current = next === 'idle' ? null : setTimeout(() => setMood('idle'), MOOD_HOLD_MS)
+    moodTimer.current = next === 'idle' || next === 'sleepy' ? null : setTimeout(() => setMood('idle'), MOOD_HOLD_MS)
   }, [])
   const say = useCallback((text?: string) => {
     if (!showQuips && !text) return
@@ -401,7 +401,7 @@ export function PetView({ config, onConfigChange }: Props) {
       })()}
       <div className="pet-dock" style={{ left: surface.petX, top: surface.petY }}>
         {quip && <div className="pet-bubble" role="status">{quip}</div>}
-        <div ref={petButton} className="pet-body" role="button" tabIndex={0} aria-label="桌宠，右键打开或收起菜单" aria-expanded={surface.mode !== 'pet'}
+        <div ref={petButton} className={`pet-body${mood === 'sleepy' ? ' pet-body--sleepy' : ''}`} data-mood={mood} role="button" tabIndex={0} aria-label="桌宠，右键打开或收起菜单" aria-expanded={surface.mode !== 'pet'}
           onContextMenu={(e) => { e.preventDefault(); e.stopPropagation(); wake(); if (!dragging.current) { start.current = null; toggleMenu(false) } }}
           onKeyDown={(e) => {
             wake()

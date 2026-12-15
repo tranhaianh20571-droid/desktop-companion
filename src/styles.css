@@ -24,8 +24,8 @@ input { caret-color: var(--accent); }
 /* 正方形画框：光晕按图内百分比定位，必须和图片同框。 */
 .pet-art { position: absolute; top: 0; left: 50%; height: 100%; aspect-ratio: 1; transform: translateX(-50%); pointer-events: none; }
 .pet-sprite { position: relative; z-index: 1; display: block; width: 100%; height: 100%; object-fit: contain; object-position: center; pointer-events: none; -webkit-user-drag: none; }
-/* 灯的光晕：半径约 24px、可见部分约 17px，按各表情的灯位计算都落在 .pet-body 的内缩范围内。 */
-.pet-lure { position: absolute; width: 46%; aspect-ratio: 1; border-radius: 50%; transform: translate(-50%, -50%); background: radial-gradient(circle, rgba(255, 214, 120, .85) 0%, rgba(255, 190, 70, .45) 34%, rgba(255, 180, 60, 0) 72%); filter: blur(5px); pointer-events: none; transition: left .3s ease, top .3s ease, opacity .4s ease; animation: pet-lure 3.6s ease-in-out infinite; }
+/* 灯的光晕：不用实时模糊滤镜，改用多停点径向渐变羽化柔光；64% 处已完全透明，缩放后仍不超出 128px 窗口。 */
+.pet-lure { position: absolute; width: 46%; aspect-ratio: 1; border-radius: 50%; transform: translate(-50%, -50%); background: radial-gradient(circle, rgba(255, 222, 132, .86) 0%, rgba(255, 204, 98, .58) 20%, rgba(255, 190, 70, .30) 40%, rgba(255, 180, 60, .10) 54%, rgba(255, 180, 60, 0) 64%); pointer-events: none; transition: left .3s ease, top .3s ease, opacity .4s ease; animation: pet-lure 3.6s ease-in-out infinite; }
 .pet-body:hover .pet-sprite { filter: brightness(1.04); }
 .pet-bubble { position: absolute; left: 0; top: 0; max-width: 128px; padding: 5px 8px; border-radius: 8px; background: var(--surface); font-size: 12px; z-index: 4; }
 /* 桌宠蓝色系只作用于自己的浮层，不覆盖群务台/待办浮层的暖色变量。 */
@@ -187,6 +187,11 @@ input { caret-color: var(--accent); }
 .panel-toast { position: absolute; bottom: 12px; left: 12px; right: 12px; padding: 9px; background: #3b3128; color: white; border-radius: 8px; font-size: 13px; }
 @keyframes pet-float { 0%,100% { transform: translateY(3px); } 50% { transform: translateY(-3px); } }
 @keyframes pet-lure { 0%,100% { transform: translate(-50%, -50%) scale(.9); } 50% { transform: translate(-50%, -50%) scale(1.1); } }
+/* 犯困即静止：停止浮动与光晕脉冲；任意交互醒来后移除状态，动画自动恢复。 */
+.pet-body--sleepy,
+.pet-body[data-mood="sleepy"],
+.pet-body--sleepy .pet-lure,
+.pet-body[data-mood="sleepy"] .pet-lure { animation: none; }
 @media (prefers-reduced-motion: reduce) { .pet-body, .pet-lure { animation: none; } .pet-lure { transition: none; } }
 
 /* ══ 毛玻璃主题 · 桌宠浮层（菜单 / 设置 / 面板） ═════════
@@ -204,8 +209,6 @@ input { caret-color: var(--accent); }
 .ctx-menu {
   border-color: var(--glass-line);
   background: linear-gradient(160deg, var(--glass-fill), var(--glass-fill-2));
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
-  backdrop-filter: blur(26px) saturate(180%);
   box-shadow: 0 0 0 1px var(--glass-rim), 0 16px 32px -12px rgba(4, 30, 70, .35), inset 0 1px 0 rgba(255, 255, 255, .9);
 }
 .ctx-menu__avatar { background: rgba(255, 255, 255, .60); box-shadow: inset 0 0 0 1px rgba(255, 255, 255, .85); }
@@ -217,8 +220,6 @@ input { caret-color: var(--accent); }
 .pet-settings {
   border-color: var(--glass-line);
   background: linear-gradient(160deg, var(--glass-fill), var(--glass-fill-2));
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
-  backdrop-filter: blur(26px) saturate(180%);
   box-shadow: 0 0 0 1px var(--glass-rim), var(--glass-shadow), inset 0 1px 0 rgba(255, 255, 255, .9);
 }
 .pet-settings__head {
@@ -238,8 +239,6 @@ input { caret-color: var(--accent); }
   border: 1px solid var(--glass-line);
   border-radius: 18px;
   background: linear-gradient(160deg, var(--glass-fill), var(--glass-fill-2));
-  -webkit-backdrop-filter: blur(26px) saturate(180%);
-  backdrop-filter: blur(26px) saturate(180%);
   box-shadow: 0 0 0 1px var(--glass-rim), var(--glass-shadow), inset 0 1px 0 rgba(255, 255, 255, .9);
 }
 .pet-panel__header h1 { letter-spacing: .01em; }
@@ -254,9 +253,6 @@ input { caret-color: var(--accent); }
 .task-filters { background: rgba(255, 255, 255, .36); }
 .task-filters button[aria-pressed="true"] { background: rgba(255, 255, 255, .82); }
 .nh-settings input { border-color: rgba(255, 255, 255, .65); background: rgba(255, 255, 255, .52); }
-@supports not ((backdrop-filter: blur(1px)) or (-webkit-backdrop-filter: blur(1px))) {
-  .ctx-menu, .pet-settings, .pet-panel { background: rgba(250, 253, 255, .97); }
-}
 
 /* ══ 海底氛围（0.9.49） ════════════════════════════════
    很淡的不规则气泡 + 低透明幻影光团，放在各窗口内容层后面。 */

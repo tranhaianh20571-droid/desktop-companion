@@ -442,4 +442,47 @@ describe('表情', () => {
     fireEvent.pointerDown(whale(), { button: 0, pointerId: 1, screenX: 100, screenY: 100 })
     expect(sprite()).toContain('idle')
   })
+
+  it('犯困时宠物容器带 sleepy 状态标记并持续静止，直到交互叫醒才清除', () => {
+    vi.useFakeTimers()
+    render(<PetView config={{ ...DEFAULT_CONFIG, showQuips: false }} onConfigChange={() => {}} />)
+    expect(whale().getAttribute('data-mood')).toBe('idle')
+    expect(whale().classList.contains('pet-body--sleepy')).toBe(false)
+    act(() => { vi.advanceTimersByTime(60_000) })
+    expect(sprite()).toContain('sleepy')
+    expect(whale().getAttribute('data-mood')).toBe('sleepy')
+    expect(whale().classList.contains('pet-body--sleepy')).toBe(true)
+    // 犯困态要一直保持到用户交互，不能几秒后自己醒来重新跑循环动画。
+    act(() => { vi.advanceTimersByTime(120_000) })
+    expect(sprite()).toContain('sleepy')
+    expect(whale().getAttribute('data-mood')).toBe('sleepy')
+    expect(whale().classList.contains('pet-body--sleepy')).toBe(true)
+    fireEvent.pointerDown(whale(), { button: 0, pointerId: 1, screenX: 100, screenY: 100 })
+    expect(sprite()).toContain('idle')
+    expect(whale().getAttribute('data-mood')).toBe('idle')
+    expect(whale().classList.contains('pet-body--sleepy')).toBe(false)
+  })
+
+  it.each(['contextmenu', 'keydown', 'drag'] as const)(
+    '犯困时任意交互（%s）立即唤醒并离开静止状态',
+    async (kind) => {
+      vi.useFakeTimers()
+      render(<PetView config={{ ...DEFAULT_CONFIG, showQuips: false }} onConfigChange={() => {}} />)
+      act(() => { vi.advanceTimersByTime(60_000) })
+      expect(sprite()).toContain('sleepy')
+      expect(whale().getAttribute('data-mood')).toBe('sleepy')
+      await act(async () => {
+        if (kind === 'contextmenu') fireEvent.contextMenu(whale())
+        else if (kind === 'keydown') fireEvent.keyDown(whale(), { key: 'Enter' })
+        else {
+          fireEvent.pointerDown(whale(), { button: 0, pointerId: 1, screenX: 100, screenY: 100 })
+          fireEvent.pointerMove(whale(), { pointerId: 1, screenX: 130, screenY: 100 })
+          fireEvent.pointerUp(whale(), { button: 0, pointerId: 1, screenX: 130, screenY: 100 })
+        }
+      })
+      expect(sprite()).not.toContain('sleepy')
+      expect(whale().getAttribute('data-mood')).not.toBe('sleepy')
+      expect(whale().classList.contains('pet-body--sleepy')).toBe(false)
+    },
+  )
 })
