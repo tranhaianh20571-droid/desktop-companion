@@ -297,6 +297,7 @@ fn python_candidate_plan(interpreter: &Path) -> (Vec<LaunchCandidate>, Option<St
     (candidates, skipped_windowless)
 }
 
+#[cfg(test)]
 fn python_candidates(interpreter: &Path) -> Vec<LaunchCandidate> {
     python_candidate_plan(interpreter).0
 }

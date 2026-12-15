@@ -938,6 +938,7 @@ pub fn stage_bytes(root: &Path, bytes: &[u8]) -> Result<StagedInstall, String> {
 /// Swap the staged version into place and point `current.json` at it. The
 /// active version is moved aside first, so a failed rename never deletes the
 /// only copy of the installed plugin.
+#[cfg(test)]
 pub fn commit_staged(staged: StagedInstall, source: &str) -> Result<InstalledPlugin, String> {
     commit_staged_with_log(staged, source, |_| {})
 }
@@ -1024,6 +1025,7 @@ pub fn commit_staged_for_app(
     })
 }
 
+#[cfg(test)]
 pub fn install_bytes_at(
     root: &Path,
     bytes: &[u8],
@@ -1032,6 +1034,7 @@ pub fn install_bytes_at(
     commit_staged(stage_bytes(root, bytes)?, source)
 }
 
+#[cfg(test)]
 pub fn install_local_at(
     root: &Path,
     zip_path: &Path,

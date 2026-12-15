@@ -74,7 +74,10 @@ pub fn run() {
             // Run the full version sweep once per host start, after
             // `start_with_pet` has loaded the plugins and finished crash
             // recovery. Installs and rollbacks prune their own plugin only.
-            plugin_registry::prune_all_versions(app.handle());
+            // Sweeping many versions touches a lot of files, so keep it off
+            // the startup thread to avoid delaying the pet window and plugins.
+            let gc_app = app.handle().clone();
+            std::thread::spawn(move || plugin_registry::prune_all_versions(&gc_app));
             plugin_host::open_todo_if_requested(app.handle());
             plugin_host::open_todo_management_if_requested(app.handle());
             if std::env::var("PET_PLUGIN_STORE").ok().as_deref() == Some("1") {
