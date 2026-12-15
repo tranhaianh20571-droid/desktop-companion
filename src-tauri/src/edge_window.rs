@@ -495,6 +495,38 @@ fn needs_cursor(window: &EdgeWindow) -> bool {
         || !window.established.click_through
 }
 
+/// Whether this window still needs the fast cursor poll: it has interactive
+/// regions to honor, the cursor is inside one of its hover zones, or it is
+/// currently taking clicks.
+fn wants_fast_cursor_poll(window: &EdgeWindow) -> bool {
+    window
+        .regions
+        .as_ref()
+        .is_some_and(|regions| !regions.interactive.is_empty())
+        || !window.established.inside.is_empty()
+        || !window.established.click_through
+}
+
+/// How long the cursor loop should wait before its next look at the edge
+/// windows. `None` when no window needs watching. Windows that are only
+/// guarding hover zones while passing clicks through can idle; any interactive
+/// region, entered hover zone or accepted click needs the fast poll.
+fn cursor_poll_interval<'a>(
+    windows: impl IntoIterator<Item = &'a EdgeWindow>,
+) -> Option<Duration> {
+    let mut watching = false;
+    for window in windows {
+        if !needs_cursor(window) {
+            continue;
+        }
+        watching = true;
+        if wants_fast_cursor_poll(window) {
+            return Some(CURSOR_POLL);
+        }
+    }
+    watching.then_some(CURSOR_IDLE_POLL)
+}
+
 /// `window.setRegions`: replace the regions of the calling window. The page
 /// gives the rectangles in its own logical pixels, counted from its top-left
 /// corner; one call replaces everything reported before. Only an edge window
@@ -525,11 +557,16 @@ pub fn set_regions(window: &WebviewWindow, params: Option<&Value>) -> Result<(),
     Ok(())
 }
 
-/// How often the cursor is looked at while an edge window has reported regions.
-/// About thirty times a second: a click that comes to rest on an interactive
-/// region is honored within a few dozen milliseconds, and the loop is too
-/// short to show in the task manager.
+/// How often the cursor is looked at while an edge window needs the fast
+/// response: it has interactive regions, the cursor is inside a hover zone, or
+/// clicks are not passing through. About thirty times a second: a click that
+/// comes to rest on an interactive region is honored within a few dozen
+/// milliseconds, and the loop is too short to show in the task manager.
 const CURSOR_POLL: Duration = Duration::from_millis(33);
+
+/// How often the cursor is looked at while every watched edge window is only
+/// guarding hover zones and passing clicks through (hidden-to-the-edge idle).
+const CURSOR_IDLE_POLL: Duration = Duration::from_millis(120);
 
 static POLLING: AtomicBool = AtomicBool::new(false);
 
@@ -566,22 +603,23 @@ enum Action {
 }
 
 /// Bring every edge window that has reported regions in line with where the
-/// cursor is. Returns false once there is none left: the loop then stops until
-/// a window reports regions again.
+/// cursor is. Returns how long the loop should sleep before its next pass, or
+/// `None` once there is none left: the loop then stops until a window reports
+/// regions again.
 #[cfg(windows)]
-fn follow_cursor(app: &AppHandle) -> bool {
-    let actions = {
+fn follow_cursor(app: &AppHandle) -> Option<Duration> {
+    let (actions, next_poll) = {
         let mut windows = registry(app);
         // Still holding the registry lock: a window that reports regions after
         // this point sees the loop as stopped and starts a new one.
-        if !windows.values().any(needs_cursor) {
+        let Some(interval) = cursor_poll_interval(windows.values()) else {
             POLLING.store(false, Ordering::Release);
-            return false;
-        }
+            return None;
+        };
         // The cursor cannot be read on every desktop (a locked screen, for
         // one). Keep what was last decided and look again later.
         let Some(sample) = cursor_sample() else {
-            return true;
+            return Some(interval);
         };
         let mut actions = Vec::new();
         for (label, window) in windows.iter_mut() {
@@ -614,23 +652,31 @@ fn follow_cursor(app: &AppHandle) -> bool {
             }
             window.established = established;
         }
-        actions
+        // Pick the next wait from the state this pass just established, so a
+        // cursor that entered a hover zone switches back to the fast poll at
+        // once and one that left it relaxes to the idle poll. When this pass
+        // cleared everything, wait one short tick before the next pass notices
+        // and stops the loop.
+        let next_poll = cursor_poll_interval(windows.values()).unwrap_or(CURSOR_POLL);
+        (actions, next_poll)
     };
     // The changes hand work to the main thread, so they are made without the
     // registry lock.
     for action in actions {
         carry_out(app, action);
     }
-    true
+    Some(next_poll)
 }
 
 /// Runs while at least one edge window has reported regions.
 #[cfg(windows)]
 fn watch_cursor(app: AppHandle) {
+    let mut interval = CURSOR_POLL;
     loop {
-        thread::sleep(CURSOR_POLL);
-        if !follow_cursor(&app) {
-            return;
+        thread::sleep(interval);
+        match follow_cursor(&app) {
+            Some(next) => interval = next,
+            None => return,
         }
     }
 }
@@ -848,5 +894,157 @@ mod tests {
         assert!(needs_cursor(&window));
         window.established.inside.clear();
         assert!(!needs_cursor(&window));
+    }
+
+    fn rect() -> edge_regions::Rect {
+        edge_regions::Rect {
+            x: 0.0,
+            y: 0.0,
+            width: 10.0,
+            height: 10.0,
+        }
+    }
+
+    fn hover_zone() -> edge_regions::HoverZone {
+        edge_regions::HoverZone {
+            id: Some("corner".into()),
+            rect: rect(),
+        }
+    }
+
+    fn hover_only() -> Regions {
+        Regions {
+            interactive: Vec::new(),
+            hover: vec![hover_zone()],
+        }
+    }
+
+    fn interactive_only() -> Regions {
+        Regions {
+            interactive: vec![rect()],
+            hover: Vec::new(),
+        }
+    }
+
+    fn idle_hover_window() -> EdgeWindow {
+        let mut window = EdgeWindow::new(480.0);
+        window.regions = Some(hover_only());
+        window
+    }
+
+    fn poll_for(window: &EdgeWindow) -> Option<Duration> {
+        cursor_poll_interval([window])
+    }
+
+    #[test]
+    fn cursor_poll_uses_the_two_documented_intervals() {
+        assert_eq!(CURSOR_POLL, Duration::from_millis(33));
+        assert_eq!(CURSOR_IDLE_POLL, Duration::from_millis(120));
+    }
+
+    #[test]
+    fn cursor_poll_is_idle_while_only_hover_zones_guard_click_through_windows() {
+        // 藤蔓隐藏到顶边：只剩悬停热区，光标不在里面，且保持点击穿透。
+        let window = idle_hover_window();
+        assert_eq!(poll_for(&window), Some(Duration::from_millis(120)));
+
+        // 其他没有区域的窗口不参与判定；多个都在守候时仍是低频。
+        let untouched = EdgeWindow::new(480.0);
+        let mut cleared = EdgeWindow::new(480.0);
+        cleared.regions = Some(Regions::default());
+        let second = idle_hover_window();
+        assert_eq!(
+            cursor_poll_interval([&window, &untouched, &cleared, &second]),
+            Some(Duration::from_millis(120))
+        );
+    }
+
+    #[test]
+    fn cursor_poll_returns_to_fast_while_the_cursor_is_inside_a_hover_zone() {
+        let mut window = idle_hover_window();
+        // 光标进入任意悬停热区：即使仍然点击穿透也要立刻恢复高频。
+        window
+            .established
+            .inside
+            .push(edge_regions::ZoneKey::Named("corner".into()));
+        assert_eq!(poll_for(&window), Some(Duration::from_millis(33)));
+
+        // 匿名热区同样算进入。
+        window.established.inside = vec![edge_regions::ZoneKey::Anonymous(0)];
+        assert_eq!(poll_for(&window), Some(Duration::from_millis(33)));
+
+        // 离开热区后回到低频守候。
+        window.established.inside.clear();
+        assert_eq!(poll_for(&window), Some(Duration::from_millis(120)));
+    }
+
+    #[test]
+    fn cursor_poll_is_fast_when_any_window_reports_an_interactive_region() {
+        // 只要存在非空交互区域，无论光标当前在哪、是否穿透，都用高频。
+        let mut window = EdgeWindow::new(480.0);
+        window.regions = Some(interactive_only());
+        assert!(window.established.click_through);
+        assert_eq!(poll_for(&window), Some(Duration::from_millis(33)));
+
+        window.regions = Some(Regions {
+            interactive: vec![rect()],
+            hover: vec![hover_zone()],
+        });
+        assert_eq!(poll_for(&window), Some(Duration::from_millis(33)));
+
+        // 多个窗口里只要有一个带交互区域，整体就是高频。
+        let guard = idle_hover_window();
+        assert_eq!(
+            cursor_poll_interval([&guard, &window]),
+            Some(Duration::from_millis(33))
+        );
+    }
+
+    #[test]
+    fn cursor_poll_is_fast_while_a_window_is_taking_clicks_or_has_pending_state() {
+        // 点击穿透关闭（正在承接点击/拖拽）时必须高频。
+        let mut taking_clicks = idle_hover_window();
+        taking_clicks.established.click_through = false;
+        assert_eq!(poll_for(&taking_clicks), Some(Duration::from_millis(33)));
+
+        // 区域被清空但仍有待派发的离开/待恢复的穿透，也是高频。
+        let mut pending_leave = EdgeWindow::new(480.0);
+        pending_leave.regions = Some(Regions::default());
+        pending_leave
+            .established
+            .inside
+            .push(edge_regions::ZoneKey::Anonymous(0));
+        assert_eq!(poll_for(&pending_leave), Some(Duration::from_millis(33)));
+
+        let mut pending_restore = EdgeWindow::new(480.0);
+        pending_restore.regions = Some(Regions::default());
+        pending_restore.established.click_through = false;
+        assert_eq!(poll_for(&pending_restore), Some(Duration::from_millis(33)));
+
+        // 即使窗口从没上报过区域，只要还欠一次恢复穿透，也要继续看。
+        let mut never_reported = EdgeWindow::new(480.0);
+        never_reported.established.click_through = false;
+        assert_eq!(poll_for(&never_reported), Some(Duration::from_millis(33)));
+    }
+
+    #[test]
+    fn cursor_poll_stops_once_all_windows_are_cleared() {
+        // 空集合、没上报过、或上报为空且没有待处理状态：没有监视需求。
+        assert_eq!(
+            cursor_poll_interval(std::iter::empty::<&EdgeWindow>()),
+            None
+        );
+        let untouched = EdgeWindow::new(480.0);
+        assert_eq!(poll_for(&untouched), None);
+        let mut cleared = EdgeWindow::new(480.0);
+        cleared.regions = Some(Regions::default());
+        assert_eq!(poll_for(&cleared), None);
+        assert_eq!(cursor_poll_interval([&untouched, &cleared]), None);
+
+        // 守候中的窗口清空悬停热区并恢复穿透后，窗口集合不再需要轮询。
+        let mut window = idle_hover_window();
+        window.regions = Some(Regions::default());
+        window.established = Established::default();
+        assert_eq!(poll_for(&window), None);
     }
 }
