@@ -296,6 +296,7 @@ pub fn sidecar_persistent(app: &AppHandle, plugin_id: &str) -> bool {
 /// never cached: a repair or a rollback can put the same package back while the
 /// pet is running, and a verdict from earlier in the session no longer holds.
 pub fn start_with_pet(app: &AppHandle) {
+    plugin_registry::prune_all_versions(app);
     let Ok(plugins) = plugin_registry::list(app) else {
         return;
     };
