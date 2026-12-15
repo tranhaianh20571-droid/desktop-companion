@@ -718,6 +718,91 @@ fn cleanup_leftovers(plugin_dir: &Path) {
     }
 }
 
+/// Remove every version directory that is not the active version, the
+/// rollback target, or an in-progress `.staging-*` directory. The keep set is
+/// always read from the persisted `current.json` and `previous.json`, never
+/// from caller state, and a missing `current.json` leaves the directory alone.
+///
+/// Cleanup is confined to `versions/`: `data/`, `logs/` and the pointer files
+/// live outside it. Individual removal failures are skipped.
+pub fn prune_versions_at(plugin_dir: &Path) {
+    let _ = prune_versions_in(plugin_dir);
+}
+
+fn prune_versions_in(plugin_dir: &Path) -> Vec<String> {
+    let Ok(current) = read_current(plugin_dir) else {
+        return Vec::new();
+    };
+    let previous = read_previous(plugin_dir).map(|previous| previous.version);
+    let versions = plugin_dir.join("versions");
+    let Ok(entries) = fs::read_dir(&versions) else {
+        return Vec::new();
+    };
+    // If the active directory is missing, a crash between moving it aside and
+    // renaming the staged version can leave `.old-<current>-*` as the only
+    // copy. Keep it so `recover_version_dir` can restore it before the next
+    // cleanup pass removes the remaining backups.
+    let current_missing = !versions.join(&current.version).is_dir();
+    let recovery_prefix = format!(".old-{}-", current.version);
+    let mut failures = Vec::new();
+    for entry in entries.flatten() {
+        let is_dir = entry
+            .file_type()
+            .map(|kind| kind.is_dir())
+            .unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name == current.version
+            || previous.as_deref() == Some(name.as_str())
+            || name.starts_with(".staging-")
+            || (current_missing && name.starts_with(&recovery_prefix))
+        {
+            continue;
+        }
+        if let Err(error) = fs::remove_dir_all(entry.path()) {
+            failures.push(format!("{}: {error}", entry.path().display()));
+        }
+    }
+    failures
+}
+
+/// Run version cleanup for every plugin directory under `root`, returning
+/// the directories that could not be removed.
+pub fn prune_all_versions_at(root: &Path) -> Vec<String> {
+    let plugins = plugins_root_at(root);
+    let Ok(entries) = fs::read_dir(&plugins) else {
+        return Vec::new();
+    };
+    let mut failures = Vec::new();
+    for entry in entries.flatten() {
+        let is_dir = entry
+            .file_type()
+            .map(|kind| kind.is_dir())
+            .unwrap_or(false);
+        if !is_dir {
+            continue;
+        }
+        let name = entry.file_name().to_string_lossy().to_string();
+        if name.starts_with('.') {
+            continue;
+        }
+        failures.extend(prune_versions_in(&entry.path()));
+    }
+    failures
+}
+
+/// Best-effort startup cleanup for every installed plugin.
+pub fn prune_all_versions(app: &AppHandle) {
+    let Ok(root) = app.path().app_data_dir() else {
+        return;
+    };
+    for failure in prune_all_versions_at(&root) {
+        crate::plugin_host::log_window(app, &format!("plugin version prune skipped: {failure}"));
+    }
+}
+
 pub struct StagedInstall {
     pub manifest: PluginManifest,
     plugin_dir: PathBuf,
@@ -897,6 +982,7 @@ pub fn commit_staged(staged: StagedInstall, source: &str) -> Result<InstalledPlu
     }
     .filter(|old| versions.join(&old.version).is_dir());
     write_previous(&plugin_dir, previous.as_ref())?;
+    prune_versions_at(&plugin_dir);
 
     Ok(InstalledPlugin {
         manifest,
@@ -1938,5 +2024,246 @@ mod tests {
         let repaired = check_integrity_at(root.path(), &official_id).unwrap();
         assert_eq!(repaired, "ok");
         assert_eq!(autostart_ids(&official_id, &repaired, &again.manifest), ["rail"]);
+    }
+
+    fn install_version(root: &Path, version: &str) {
+        let zip_path = root.join(format!("hello-{version}.zip"));
+        make_zip_version(&zip_path, version);
+        install_local_at(root, &zip_path, "local").unwrap();
+    }
+
+    fn version_dir_names(plugin_dir: &Path) -> Vec<String> {
+        let mut names: Vec<String> = fs::read_dir(plugin_dir.join("versions"))
+            .unwrap()
+            .flatten()
+            .filter(|entry| {
+                entry
+                    .file_type()
+                    .map(|kind| kind.is_dir())
+                    .unwrap_or(false)
+            })
+            .map(|entry| entry.file_name().to_string_lossy().to_string())
+            .collect();
+        names.sort();
+        names
+    }
+
+    #[test]
+    fn install_prunes_older_versions_and_keeps_rollback_working() {
+        let root = tempfile::tempdir().unwrap();
+        install_version(root.path(), "0.1.0");
+        install_version(root.path(), "0.2.0");
+        install_version(root.path(), "0.3.0");
+
+        let plugin_dir = root.path().join("plugins/com.example.hello");
+        assert_eq!(version_dir_names(&plugin_dir), ["0.2.0", "0.3.0"]);
+        let listed = list_at(root.path()).unwrap();
+        assert_eq!(listed[0].manifest.version, "0.3.0");
+        assert_eq!(view(&listed[0]).previous_version.as_deref(), Some("0.2.0"));
+
+        let rolled = rollback_at(root.path(), "com.example.hello").unwrap();
+        assert_eq!(rolled.manifest.version, "0.2.0");
+        assert_eq!(
+            check_integrity_at(root.path(), "com.example.hello").unwrap(),
+            "ok"
+        );
+        let listed = list_at(root.path()).unwrap();
+        assert_eq!(listed[0].manifest.version, "0.2.0");
+        assert_eq!(view(&listed[0]).previous_version.as_deref(), Some("0.3.0"));
+    }
+
+    #[test]
+    fn prune_keeps_staging_data_and_logs_and_removes_stale_backups() {
+        let root = tempfile::tempdir().unwrap();
+        install_version(root.path(), "0.1.0");
+        install_version(root.path(), "0.2.0");
+        install_version(root.path(), "0.3.0");
+
+        let plugin_dir = root.path().join("plugins/com.example.hello");
+        let versions = plugin_dir.join("versions");
+        fs::create_dir_all(versions.join(".old-0.3.0-42")).unwrap();
+        fs::write(versions.join(".old-0.3.0-42/stale.txt"), b"old").unwrap();
+        fs::create_dir_all(versions.join(".bak-0.2.0-7")).unwrap();
+        fs::write(versions.join(".bak-0.2.0-7/stale.txt"), b"bak").unwrap();
+        fs::create_dir_all(versions.join(".staging-123-1")).unwrap();
+        fs::write(versions.join(".staging-123-1/plugin.json"), b"{}").unwrap();
+        fs::create_dir_all(plugin_dir.join("data")).unwrap();
+        fs::write(plugin_dir.join("data/state.db"), b"data").unwrap();
+        fs::create_dir_all(plugin_dir.join("logs")).unwrap();
+        fs::write(plugin_dir.join("logs/sidecar.log"), b"log").unwrap();
+
+        prune_versions_at(&plugin_dir);
+
+        assert_eq!(
+            version_dir_names(&plugin_dir),
+            [".staging-123-1", "0.2.0", "0.3.0"]
+        );
+        assert!(plugin_dir.join("data/state.db").is_file());
+        assert!(plugin_dir.join("logs/sidecar.log").is_file());
+        assert_eq!(read_current(&plugin_dir).unwrap().version, "0.3.0");
+        assert_eq!(read_previous(&plugin_dir).unwrap().version, "0.2.0");
+    }
+
+    #[test]
+    fn prune_without_previous_keeps_only_current() {
+        let root = tempfile::tempdir().unwrap();
+        install_version(root.path(), "0.1.0");
+        let plugin_dir = root.path().join("plugins/com.example.hello");
+        fs::create_dir_all(plugin_dir.join("versions/0.0.9")).unwrap();
+        assert_eq!(version_dir_names(&plugin_dir), ["0.0.9", "0.1.0"]);
+
+        prune_versions_at(&plugin_dir);
+        assert_eq!(version_dir_names(&plugin_dir), ["0.1.0"]);
+
+        install_version(root.path(), "0.2.0");
+        fs::remove_file(plugin_dir.join("previous.json")).unwrap();
+        assert_eq!(version_dir_names(&plugin_dir), ["0.1.0", "0.2.0"]);
+
+        prune_versions_at(&plugin_dir);
+        assert_eq!(version_dir_names(&plugin_dir), ["0.2.0"]);
+        assert_eq!(
+            check_integrity_at(root.path(), "com.example.hello").unwrap(),
+            "ok"
+        );
+    }
+
+    #[test]
+    fn prune_leaves_versions_alone_when_current_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        let plugin_dir = root.path().join("plugins/com.example.hello");
+        fs::create_dir_all(plugin_dir.join("versions/0.1.0")).unwrap();
+        fs::create_dir_all(plugin_dir.join("versions/0.9.0")).unwrap();
+
+        prune_versions_at(&plugin_dir);
+
+        assert_eq!(version_dir_names(&plugin_dir), ["0.1.0", "0.9.0"]);
+    }
+
+    #[test]
+    fn prune_all_versions_cleans_each_plugin_directory() {
+        let root = tempfile::tempdir().unwrap();
+        install_version(root.path(), "0.1.0");
+        install_version(root.path(), "0.2.0");
+        install_version(root.path(), "0.3.0");
+        let second_id = "com.example.world";
+        let manifest = windows_manifest(
+            second_id,
+            r#"{ "id": "main", "title": "Main", "width": 600, "height": 400 }"#,
+        );
+        install_manifest(root.path(), "world-1.zip", &manifest).unwrap();
+        let second_zip = root.path().join("world-2.zip");
+        make_custom_zip(
+            &second_zip,
+            &manifest.replace("\"0.1.0\"", "\"0.2.0\""),
+            &[],
+        );
+        install_local_at(root.path(), &second_zip, "local").unwrap();
+        let world_dir = root.path().join("plugins").join(second_id);
+        fs::create_dir_all(world_dir.join("versions/0.0.1")).unwrap();
+
+        let failures = prune_all_versions_at(root.path());
+
+        assert!(failures.is_empty(), "{failures:?}");
+        let hello_dir = root.path().join("plugins/com.example.hello");
+        assert_eq!(version_dir_names(&hello_dir), ["0.2.0", "0.3.0"]);
+        assert_eq!(version_dir_names(&world_dir), ["0.1.0", "0.2.0"]);
+    }
+
+    #[test]
+    fn prune_preserves_recovery_backup_when_current_directory_is_missing() {
+        let root = tempfile::tempdir().unwrap();
+        install_version(root.path(), "0.1.0");
+        install_version(root.path(), "0.2.0");
+        install_version(root.path(), "0.3.0");
+        let plugin_dir = root.path().join("plugins/com.example.hello");
+        let versions = plugin_dir.join("versions");
+        // Simulate a crash after the active version was moved aside and before
+        // the staged version took its place.
+        fs::rename(
+            versions.join("0.3.0"),
+            versions.join(".old-0.3.0-999"),
+        )
+        .unwrap();
+        fs::create_dir_all(versions.join("0.1.0")).unwrap();
+        fs::create_dir_all(versions.join(".bak-0.1.0-7")).unwrap();
+
+        prune_versions_at(&plugin_dir);
+
+        assert_eq!(
+            version_dir_names(&plugin_dir),
+            [".old-0.3.0-999", "0.2.0"]
+        );
+        let listed = list_at(root.path()).unwrap();
+        assert_eq!(listed[0].manifest.version, "0.3.0");
+        assert_eq!(version_dir_names(&plugin_dir), ["0.2.0", "0.3.0"]);
+        assert_eq!(
+            check_integrity_at(root.path(), "com.example.hello").unwrap(),
+            "ok"
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn install_prunes_other_versions_when_stale_directory_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        install_version(root.path(), "0.1.0");
+        install_version(root.path(), "0.2.0");
+        install_version(root.path(), "0.3.0");
+        let plugin_dir = root.path().join("plugins/com.example.hello");
+        let locked = plugin_dir.join("versions/.bak-locked-1");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("stale.txt"), b"stale").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(locked.join("stale.txt"))
+            .unwrap();
+
+        let zip_path = root.path().join("hello-0.4.0.zip");
+        make_zip_version(&zip_path, "0.4.0");
+        let installed = install_local_at(root.path(), &zip_path, "local").unwrap();
+
+        assert_eq!(installed.manifest.version, "0.4.0");
+        assert_eq!(
+            version_dir_names(&plugin_dir),
+            [".bak-locked-1", "0.3.0", "0.4.0"]
+        );
+        let listed = list_at(root.path()).unwrap();
+        assert_eq!(listed[0].manifest.version, "0.4.0");
+        drop(lock);
+
+        prune_versions_at(&plugin_dir);
+        assert_eq!(version_dir_names(&plugin_dir), ["0.3.0", "0.4.0"]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn prune_skips_a_locked_history_directory_without_failing() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let root = tempfile::tempdir().unwrap();
+        install_version(root.path(), "0.1.0");
+        install_version(root.path(), "0.2.0");
+        install_version(root.path(), "0.3.0");
+        let plugin_dir = root.path().join("plugins/com.example.hello");
+        let locked = plugin_dir.join("versions/0.1.0");
+        fs::create_dir_all(&locked).unwrap();
+        fs::write(locked.join("stale.txt"), b"stale").unwrap();
+        let lock = fs::OpenOptions::new()
+            .read(true)
+            .share_mode(0)
+            .open(locked.join("stale.txt"))
+            .unwrap();
+
+        prune_versions_at(&plugin_dir);
+
+        assert!(locked.is_dir());
+        assert_eq!(version_dir_names(&plugin_dir), ["0.1.0", "0.2.0", "0.3.0"]);
+        drop(lock);
+
+        prune_versions_at(&plugin_dir);
+        assert_eq!(version_dir_names(&plugin_dir), ["0.2.0", "0.3.0"]);
     }
 }

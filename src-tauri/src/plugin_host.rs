@@ -296,9 +296,12 @@ pub fn sidecar_persistent(app: &AppHandle, plugin_id: &str) -> bool {
 /// never cached: a repair or a rollback can put the same package back while the
 /// pet is running, and a verdict from earlier in the session no longer holds.
 pub fn start_with_pet(app: &AppHandle) {
+    // Load first so a crash-recovery rename restores the active version before
+    // version cleanup runs.
     let Ok(plugins) = plugin_registry::list(app) else {
         return;
     };
+    plugin_registry::prune_all_versions(app);
     for plugin in plugins {
         let id = &plugin.manifest.id;
         let pet_sidecar = plugin_registry::official_id_allowed(id)
