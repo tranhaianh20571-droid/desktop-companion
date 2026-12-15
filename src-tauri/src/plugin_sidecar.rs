@@ -9,7 +9,7 @@ use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 #[cfg(windows)]
 use std::os::windows::process::CommandExt;
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::thread;
 use std::time::Duration;
 use tauri::{AppHandle, Manager};
@@ -102,14 +102,36 @@ fn close_job(job: usize) {
     }
 }
 
-fn health_once(port: u16, token: &str, path: &str) -> Result<Value, String> {
+/// One process-wide blocking client so every sidecar call reuses the same
+/// loopback connection pool instead of spawning a fresh runtime per request.
+/// Built without system proxy detection: loopback traffic must never be sent
+/// through a user-configured proxy. A failed build is not cached, so a later
+/// call can retry instead of wedging the `OnceLock` forever.
+fn shared_client() -> Result<&'static reqwest::blocking::Client, String> {
+    static SHARED_CLIENT: OnceLock<Mutex<Option<&'static reqwest::blocking::Client>>> =
+        OnceLock::new();
+    let slot = SHARED_CLIENT.get_or_init(|| Mutex::new(None));
+    let mut guard = slot
+        .lock()
+        .map_err(|_| "sidecar http client state poisoned".to_string())?;
+    if let Some(client) = *guard {
+        return Ok(client);
+    }
     let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_millis(700))
+        .no_proxy()
         .build()
         .map_err(|error| error.to_string())?;
+    let client: &'static reqwest::blocking::Client = Box::leak(Box::new(client));
+    *guard = Some(client);
+    Ok(client)
+}
+
+fn health_once(port: u16, token: &str, path: &str) -> Result<Value, String> {
+    let client = shared_client()?;
     let response = client
         .get(format!("http://127.0.0.1:{port}{path}"))
         .header("X-Token", token)
+        .timeout(Duration::from_millis(700))
         .send()
         .map_err(|error| error.to_string())?;
     if !response.status().is_success() {
@@ -485,11 +507,9 @@ fn call_inner(
         }
     }
 
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_millis(endpoint.timeout_ms))
-        .build()
-        .map_err(|error| rpc_error("transport", &error.to_string(), false))?;
+    let client = shared_client().map_err(|error| rpc_error("transport", &error, false))?;
     let url = format!("http://127.0.0.1:{port}{path}");
+    let timeout = Duration::from_millis(endpoint.timeout_ms);
     let mut request = if endpoint.method == "POST" {
         let mut body = params.clone();
         // Only a declared `{id}` path consumes the id; other endpoints keep the
@@ -499,9 +519,9 @@ fn call_inner(
                 object.remove("id");
             }
         }
-        client.post(url).json(&body)
+        client.post(url).json(&body).timeout(timeout)
     } else {
-        client.get(url)
+        client.get(url).timeout(timeout)
     };
     request = request.header("X-Token", token);
     let response = request.send().map_err(|error| {
@@ -574,15 +594,13 @@ pub fn proxy(
             .ok_or_else(|| format!("sidecar is not running: {plugin_id}"))?;
         (sidecar.port, sidecar.token.clone())
     };
-    let client = reqwest::blocking::Client::builder()
-        .timeout(Duration::from_secs(30))
-        .build()
-        .map_err(|error| error.to_string())?;
+    let client = shared_client()?;
     let url = format!("http://127.0.0.1:{port}{path}");
+    let timeout = Duration::from_secs(30);
     let mut request = if method.eq_ignore_ascii_case("POST") {
-        client.post(url)
+        client.post(url).timeout(timeout)
     } else {
-        client.get(url)
+        client.get(url).timeout(timeout)
     };
     request = request.header("X-Token", token);
     if let Some(body) = body {
@@ -730,5 +748,143 @@ mod tests {
         assert_eq!(value["message"], "too many");
         assert_eq!(value["retryable"], true);
         server.join().ok();
+    }
+
+    fn read_http_request(stream: &mut std::net::TcpStream) -> Option<Vec<u8>> {
+        let mut buf = Vec::new();
+        let mut chunk = [0u8; 1024];
+        loop {
+            let n = match stream.read(&mut chunk) {
+                Ok(0) => return None,
+                Ok(n) => n,
+                Err(_) => return None,
+            };
+            buf.extend_from_slice(&chunk[..n]);
+            if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+                let head = String::from_utf8_lossy(&buf[..pos]).to_string();
+                let len = head
+                    .lines()
+                    .find_map(|line| {
+                        line.to_ascii_lowercase()
+                            .strip_prefix("content-length:")
+                            .map(|value| value.trim().parse::<usize>().unwrap_or(0))
+                    })
+                    .unwrap_or(0);
+                if buf.len() >= pos + 4 + len {
+                    return Some(buf);
+                }
+            }
+        }
+    }
+
+    fn serve_delayed(delay: Duration) -> (u16, std::thread::JoinHandle<()>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut buf = [0u8; 1024];
+            let _ = stream.read(&mut buf);
+            thread::sleep(delay);
+            let _ = stream.write_all(
+                b"HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: 11\r\nConnection: close\r\n\r\n{\"ok\":true}",
+            );
+        });
+        (port, handle)
+    }
+
+    fn serve_keepalive(count: usize, body: &'static str) -> (u16, std::thread::JoinHandle<usize>) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || {
+            let mut accepted = 0usize;
+            let mut served = 0usize;
+            while served < count {
+                let (mut stream, _) = listener.accept().unwrap();
+                accepted += 1;
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .unwrap();
+                while served < count {
+                    if read_http_request(&mut stream).is_none() {
+                        break;
+                    }
+                    let response = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\n\r\n{body}",
+                        body.len()
+                    );
+                    if stream.write_all(response.as_bytes()).is_err() {
+                        break;
+                    }
+                    served += 1;
+                }
+            }
+            accepted
+        });
+        (port, handle)
+    }
+
+    #[test]
+    fn shared_client_is_one_process_wide_instance() {
+        let first = shared_client().unwrap();
+        let second = shared_client().unwrap();
+        assert!(
+            std::ptr::eq(first, second),
+            "all sidecar HTTP calls must share one client"
+        );
+    }
+
+    #[test]
+    fn shared_client_applies_timeout_per_request() {
+        let (slow_port, slow) = serve_delayed(Duration::from_millis(600));
+        let mut short_timeout = endpoint("/api/slow");
+        short_timeout.timeout_ms = 80;
+        let error = call_inner(slow_port, "tok", &short_timeout, json!({})).unwrap_err();
+        let value: Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(value["code"], "timeout");
+        assert_eq!(value["retryable"], true);
+        slow.join().ok();
+
+        let (fast_port, fast) = serve_once("200 OK", r#"{"ok":true}"#);
+        let mut long_timeout = endpoint("/api/fast");
+        long_timeout.timeout_ms = 5_000;
+        let result = call_inner(fast_port, "tok", &long_timeout, json!({"id":"a"})).unwrap();
+        assert_eq!(result["ok"], true);
+        fast.join().unwrap();
+    }
+
+    #[test]
+    fn shared_client_reuses_one_connection_for_sequential_calls() {
+        let (port, server) = serve_keepalive(3, r#"{"ok":true}"#);
+        for index in 0..3 {
+            let result = call_inner(port, "tok", &endpoint("/api/echo"), json!({"n": index}))
+                .unwrap();
+            assert_eq!(result["ok"], true);
+        }
+        let accepted = server.join().unwrap();
+        assert_eq!(
+            accepted, 1,
+            "sequential sidecar calls should reuse the pooled loopback connection"
+        );
+    }
+
+    #[test]
+    fn connection_refused_maps_to_retryable_refused() {
+        let port = free_port().unwrap();
+        let error = call_inner(port, "tok", &endpoint("/api/x"), json!({})).unwrap_err();
+        let value: Value = serde_json::from_str(&error).unwrap();
+        assert_eq!(value["code"], "refused");
+        assert_eq!(value["retryable"], true);
+    }
+
+    #[test]
+    fn health_once_uses_shared_client_and_reads_json() {
+        let (port, server) = serve_once("200 OK", r#"{"ok":true}"#);
+        let value = health_once(port, "tok", "/api/health").unwrap();
+        assert_eq!(value["ok"], true);
+        let request = server.join().unwrap();
+        assert!(
+            request.to_ascii_lowercase().contains("x-token: tok"),
+            "request: {request}"
+        );
     }
 }
