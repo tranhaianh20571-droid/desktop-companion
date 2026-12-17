@@ -378,6 +378,17 @@ pub fn start_with_pet(app: &AppHandle) {
     }
 }
 
+/// 在后台线程启动随桌宠常驻的侧车与自启窗口，避免完整性校验与健康检查阻塞 UI 线程。
+pub fn start_with_pet_background(app: &AppHandle) {
+    let app_handle = app.clone();
+    if let Err(error) = std::thread::Builder::new()
+        .name("plugin-startup".into())
+        .spawn(move || start_with_pet(&app_handle))
+    {
+        log_window(app, &format!("plugin startup thread failed to spawn: {error}"));
+    }
+}
+
 /// Start a plugin's `lifecycle: pet` sidecar when its files are intact. The
 /// sidecar keeps running for the whole pet session even when no plugin window
 /// is open; a plugin that fails the check is reported and left stopped.
@@ -565,23 +576,40 @@ fn webview_ready(_window: &WebviewWindow) -> bool {
     true
 }
 
-fn check_ready_on_main(app: &AppHandle, label: &str) -> bool {
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ReadyState {
+    Ready,
+    NotReady,
+    Gone,
+}
+
+fn check_ready_on_main(app: &AppHandle, label: &str) -> ReadyState {
     let (tx, rx) = std::sync::mpsc::channel();
     let app_handle = app.clone();
     let label = label.to_string();
     if app
         .run_on_main_thread(move || {
-            let ready = app_handle
-                .get_webview_window(&label)
-                .map(|window| webview_ready(&window))
-                .unwrap_or(false);
-            let _ = tx.send(ready);
+            let state = match app_handle.get_webview_window(&label) {
+                None => ReadyState::Gone,
+                Some(window) => {
+                    // 最小化或隐藏窗口的客户端矩形为 0×0，不应被误判为渲染器缺失而销毁重建。
+                    let minimized = window.is_minimized().unwrap_or(false);
+                    let visible = window.is_visible().unwrap_or(true);
+                    if minimized || !visible || webview_ready(&window) {
+                        ReadyState::Ready
+                    } else {
+                        ReadyState::NotReady
+                    }
+                }
+            };
+            let _ = tx.send(state);
         })
         .is_err()
     {
-        return false;
+        return ReadyState::Gone;
     }
-    rx.recv_timeout(Duration::from_secs(3)).unwrap_or(false)
+    rx.recv_timeout(Duration::from_secs(3))
+        .unwrap_or(ReadyState::NotReady)
 }
 
 fn destroy_on_main(app: &AppHandle, label: &str) {
@@ -605,12 +633,20 @@ fn destroy_on_main(app: &AppHandle, label: &str) {
 /// is created re-entrantly from an IPC callback.
 fn schedule_ready_check(app: AppHandle, label: String, plugin_id: String, window_id: String) {
     std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(1500));
-        if check_ready_on_main(&app, &label) {
-            if let Ok(mut retries) = window_retries().lock() {
-                retries.remove(&label);
+        // 先在 1.5s 检查；若高负载下 WebView2 仍在初始化，再宽限轮询到 4.0s，
+        // 避免误杀健康窗口。窗口若已被用户关闭（Gone）则立刻退出，绝不重新弹出。
+        let waits_ms = [1_500u64, 500, 500, 500, 500, 500];
+        for wait in waits_ms {
+            std::thread::sleep(Duration::from_millis(wait));
+            match check_ready_on_main(&app, &label) {
+                ReadyState::Ready | ReadyState::Gone => {
+                    if let Ok(mut retries) = window_retries().lock() {
+                        retries.remove(&label);
+                    }
+                    return;
+                }
+                ReadyState::NotReady => {}
             }
-            return;
         }
         let attempt = {
             let mut retries = window_retries()
@@ -622,7 +658,7 @@ fn schedule_ready_check(app: AppHandle, label: String, plugin_id: String, window
         };
         log_window(
             &app,
-            &format!("window {label} has no renderer after 1.5s (attempt {attempt})"),
+            &format!("window {label} has no renderer after 4.0s (attempt {attempt})"),
         );
         destroy_on_main(&app, &label);
         if attempt >= 2 {
@@ -810,6 +846,7 @@ fn open_plugin_window_with_activation(
     let known_children = webview_child_pids();
     match builder.build() {
         Ok(built) => {
+            crate::window_recovery::attach_plugin(&built, is_popup || is_edge, is_edge);
             if is_edge {
                 // Docked, click-through everywhere and on screen without focus.
                 if let Err(error) = crate::edge_window::launch(app, &built, window.width) {
@@ -884,6 +921,7 @@ fn discard_window(app: &AppHandle, label: &str) {
     }
     // Also drops an edge window reserved before a build that failed.
     crate::edge_window::forget(app, label);
+    crate::window_recovery::forget(label);
 }
 
 #[tauri::command]
@@ -918,7 +956,7 @@ pub fn plugin_install_local(app: AppHandle, zip_path: String) -> Result<PluginVi
     let staged = plugin_registry::stage_bytes(&root, &bytes)?;
     prepare_replacement(&app, &staged.manifest.id);
     let plugin = plugin_registry::commit_staged_for_app(staged, "local", &app)?;
-    start_with_pet(&app);
+    start_with_pet_background(&app);
     Ok(plugin_registry::view(&plugin))
 }
 
@@ -975,7 +1013,7 @@ pub fn plugin_uninstall(app: AppHandle, plugin_id: String) -> Result<(), String>
 pub fn plugin_rollback(app: AppHandle, plugin_id: String) -> Result<PluginView, String> {
     prepare_replacement(&app, &plugin_id);
     let plugin = plugin_registry::rollback(&app, &plugin_id)?;
-    start_with_pet(&app);
+    start_with_pet_background(&app);
     Ok(plugin_registry::view(&plugin))
 }
 
@@ -1080,25 +1118,29 @@ fn plugin_rpc_blocking(
             {
                 return Err(format!("window not contributed: {window_id}"));
             }
-            // Creating a WebView from inside a synchronous plugin_rpc call leaves the
-            // new window blank on WebView2. Queue it after the IPC turn returns.
+            // 在后台线程中异步创建窗口，避免 `plugin_sidecar::ensure` 或 WebView2 初始化阻塞主线程。
             let app = window.app_handle().clone();
             let queued_plugin = plugin_id.clone();
             let queued_window = window_id.to_string();
-            std::thread::spawn(move || {
-                std::thread::sleep(std::time::Duration::from_millis(120));
-                let main_app = app.clone();
-                let _ = app.run_on_main_thread(move || {
+            let _ = std::thread::Builder::new()
+                .name("plugin-window-open".into())
+                .spawn(move || {
+                    std::thread::sleep(std::time::Duration::from_millis(120));
                     if let Err(error) = open_plugin_window_with_activation(
-                        &main_app,
+                        &app,
                         &queued_plugin,
                         &queued_window,
                         Some(ActivationSource::WindowOpen),
                     ) {
+                        log_window(
+                            &app,
+                            &format!(
+                                "window.open failed for {queued_plugin}/{queued_window}: {error}"
+                            ),
+                        );
                         let _ = fs::write(report_path("p4b-open-error.log"), error);
                     }
                 });
-            });
             Ok(json!({ "ok": true, "queued": true, "windowId": window_id }))
         }
         "sidecar.status" => plugin_sidecar::status(&window.app_handle(), &plugin_id),
@@ -1146,6 +1188,7 @@ fn plugin_rpc_blocking(
 }
 
 pub fn forget(app: &AppHandle, label: &str) -> Option<String> {
+    crate::window_recovery::forget(label);
     if let Ok(mut sessions) = app.state::<PluginState>().0.lock() {
         return sessions.remove(label).map(|session| session.plugin_id);
     }

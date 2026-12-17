@@ -342,7 +342,7 @@ pub fn plugin_store_install(app: AppHandle, zip_path: String) -> Result<PluginVi
     let staged = plugin_registry::stage_bytes(&root, &bytes)?;
     crate::plugin_host::prepare_replacement(&app, &staged.manifest.id);
     let installed = plugin_registry::commit_staged_for_app(staged, "official", &app)?;
-    crate::plugin_host::start_with_pet(&app);
+    crate::plugin_host::start_with_pet_background(&app);
     Ok(plugin_registry::view(&installed))
 }
 

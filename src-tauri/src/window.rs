@@ -68,10 +68,16 @@ pub fn restore_pet_position<R: Runtime>(app: &AppHandle<R>) {
         return;
     };
     let _ = window.set_size(tauri::LogicalSize::new(128.0, 128.0));
+    let mut restored = false;
     if let Ok(text) = fs::read_to_string(position_file(app)) {
         if let Ok(pos) = serde_json::from_str::<WindowPosition>(&text) {
             let _ = window.set_position(tauri::Position::Physical(pos.into()));
+            restored = true;
         }
+    }
+    if !restored {
+        // 首次启动没有位置存档时，在仍处于隐藏态时居中，避免窗口在居中与目标位之间闪跳。
+        let _ = window.center();
     }
     if let Ok(mut bounds) = compact_bounds(&window) {
         if let Ok(area) = work_area(&window, bounds) {

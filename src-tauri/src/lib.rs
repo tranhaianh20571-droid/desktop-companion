@@ -16,6 +16,7 @@ mod plugin_store;
 mod raster_probe;
 mod surface;
 mod window;
+mod window_recovery;
 
 use std::collections::HashSet;
 use std::sync::{Mutex, OnceLock};
@@ -31,7 +32,12 @@ fn minimized_plugin_windows() -> &'static Mutex<HashSet<String>> {
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    tauri::Builder::default()
+    window_recovery::install_panic_hook();
+    if !window_recovery::acquire_single_instance() {
+        return;
+    }
+
+    let app = tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .register_uri_scheme_protocol("plugin", |ctx, request| {
             plugin_host::protocol(ctx.app_handle(), request)
@@ -49,12 +55,15 @@ pub fn run() {
             // the app keeps running breaks new plugin windows (RPC_E_DISCONNECTED).
             plugin_host::log_runtime_version(app.handle());
             // 页面缩放会被 WebView2 按站点持久化；启动时归位，避免上一次误触的缩放把鲸鱼放大裁切。
+            // 桌宠以 visible=false 创建，待归位、缩放与故障恢复钩子就绪后再显示，杜绝中屏空白方块闪烁。
             if let Some(pet) = app.get_webview_window("pet") {
                 let _ = pet.set_zoom(1.0);
                 #[cfg(windows)]
                 if let Ok(dpi) = pet.scale_factor() {
                     raster_probe::apply(&pet, dpi);
                 }
+                window_recovery::attach_pet(&pet);
+                let _ = pet.show();
             }
             if let Ok(zip) = std::env::var("PET_PLUGIN_INSTALL_LOCAL") {
                 if let Err(error) = plugin_registry::install_local(
@@ -70,14 +79,23 @@ pub fn run() {
                 }
             }
             plugin_host::open_hello_if_requested(app.handle());
-            plugin_host::start_with_pet(app.handle());
-            // Run the full version sweep once per host start, after
-            // `start_with_pet` has loaded the plugins and finished crash
-            // recovery. Installs and rollbacks prune their own plugin only.
-            // Sweeping many versions touches a lot of files, so keep it off
-            // the startup thread to avoid delaying the pet window and plugins.
-            let gc_app = app.handle().clone();
-            std::thread::spawn(move || plugin_registry::prune_all_versions(&gc_app));
+            // Keep integrity hashing, persistent sidecar startup, autostart edge
+            // windows, and version GC off the UI thread so the pet window never
+            // freezes at startup. `prune_all_versions` still runs strictly after
+            // `start_with_pet` finishes loading plugins and crash recovery.
+            let startup_app = app.handle().clone();
+            if let Err(error) = std::thread::Builder::new()
+                .name("plugin-startup".into())
+                .spawn(move || {
+                    plugin_host::start_with_pet(&startup_app);
+                    plugin_registry::prune_all_versions(&startup_app);
+                })
+            {
+                plugin_host::log_window(
+                    app.handle(),
+                    &format!("plugin startup thread failed to spawn: {error}"),
+                );
+            }
             plugin_host::open_todo_if_requested(app.handle());
             plugin_host::open_todo_management_if_requested(app.handle());
             if std::env::var("PET_PLUGIN_STORE").ok().as_deref() == Some("1") {
@@ -125,6 +143,7 @@ pub fn run() {
                 }
                 if window.label() == "pet" {
                     plugin_sidecar::stop_all(window.app_handle());
+                    window.app_handle().exit(0);
                 }
             }
             #[cfg(windows)]
@@ -166,8 +185,14 @@ pub fn run() {
             plugin_store::plugin_store_catalog,
             plugin_store::plugin_store_install,
         ])
-        .run(tauri::generate_context!())
+        .build(tauri::generate_context!())
         .expect("桌面伙伴启动失败");
+    app.run(|app_handle, event| {
+        if let tauri::RunEvent::Exit = event {
+            plugin_sidecar::stop_all(app_handle);
+            window_recovery::release_single_instance();
+        }
+    });
 }
 
 #[cfg(test)]

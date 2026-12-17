@@ -219,7 +219,7 @@ pub fn open_plugins_store(app: &AppHandle) -> Result<(), String> {
         plugins.show().map_err(|_| unavailable())?;
         return plugins.set_focus().map_err(|_| unavailable());
     }
-    WebviewWindowBuilder::new(
+    let built = WebviewWindowBuilder::new(
         app,
         "plugins",
         WebviewUrl::App("index.html?window=plugins".into()),
@@ -231,6 +231,7 @@ pub fn open_plugins_store(app: &AppHandle) -> Result<(), String> {
     .center()
     .build()
     .map_err(|_| unavailable())?;
+    crate::window_recovery::attach_plain(&built);
     Ok(())
 }
 

@@ -383,6 +383,28 @@ fn set_click_through(window: &WebviewWindow, enabled: bool) -> Result<(), String
     .map_err(|error| error.to_string())
 }
 
+/// 贴边窗口的渲染进程崩溃时立刻恢复整窗鼠标穿透并清空已上报区域，
+/// 防止错误页在重载完成前拦住用户的桌面点击。
+pub fn reset_to_click_through(app: &AppHandle, label: &str) {
+    let was_edge = {
+        let mut windows = registry(app);
+        if let Some(entry) = windows.get_mut(label) {
+            entry.regions = None;
+            entry.established = Established::default();
+            true
+        } else {
+            false
+        }
+    };
+    if !was_edge {
+        return;
+    }
+    notify_cursor_wake();
+    if let Some(window) = app.get_webview_window(label) {
+        let _ = set_click_through(&window, true);
+    }
+}
+
 /// How often the primary display is compared with the layout the edge windows
 /// were docked at. Nothing is compared while no edge window exists.
 const DISPLAY_POLL: Duration = Duration::from_secs(1);

@@ -22,8 +22,8 @@
         "transparent": true,
         "alwaysOnTop": true,
         "skipTaskbar": true,
-        "center": true,
-        "visible": true,
+        "center": false,
+        "visible": false,
         "shadow": false,
         "zoomHotkeysEnabled": false
       }
